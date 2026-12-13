@@ -384,13 +384,14 @@ def _usbfs_available():
 
 
 def _partition_transfer_argv(dfu_util, port, alternative, option, path, size=None,
-                             alternative_size=None):
+                             alternative_size=None, depth=None):
     """Build a whole-alternative read (-U) or write (-D) command.
 
     The pipelined helper queues DFU requests instead of waiting a USB round
     trip for each block. JIBO_DFU_TRANSFER=dfu-util selects dfu-util. A read
     of the first size bytes of a larger alternative still reads the helper's
     whole alternative_size, so the loader's read cursor ends at the start.
+    depth sets how many reads the helper queues; dfu-util always sends one.
     """
     mode = os.environ.get("JIBO_DFU_TRANSFER", "pipelined")
     if mode not in ("pipelined", "dfu-util"):
@@ -402,6 +403,8 @@ def _partition_transfer_argv(dfu_util, port, alternative, option, path, size=Non
         if option == "-U" and alternative_size is not None and alternative_size != size:
             argv[-1] = str(alternative_size)
             argv += ["--prefix", str(size)]
+        if option == "-U" and depth is not None:
+            argv += ["--depth", str(depth)]
         return [sys.executable, str(PIPELINE_HELPER)] + argv
     return [dfu_util] + argv
 
@@ -443,9 +446,126 @@ def shofel_dfu_available():
         return False
 
 
+_SHOFEL_LAUNCH_LINE = "Starting verified ARM-state SPL at 0x80108000."
+_SHOFEL_RAMINIT_PHASES = (
+    "payload entry", "PMC STRAPPING_OPT_A", "RAM_CODE", "board profile gate",
+    "before SDRAM init", "after SDRAM init", "DRAM size MiB", "required DRAM range flags",
+    "DRAM scratch word 0", "DRAM scratch word 1", "DRAM scratch word 2", "DRAM scratch word 3",
+    "DRAM scratch restore flags", "blocked", "complete",
+)
+
+
+def _entry_helper_transcript(output):
+    """Keep only complete, known helper records; never USB serials or chip IDs."""
+    lines = []
+    for line in output.splitlines():  # Staging progress is separated by carriage returns.
+        phase = re.fullmatch(r"RAMINIT phase ([0-9]{1,2}) \(([^()]*)\): 0x[0-9a-fA-F]{8}", line)
+        if phase:
+            index = int(phase[1])
+            if index < len(_SHOFEL_RAMINIT_PHASES) and phase[2] == _SHOFEL_RAMINIT_PHASES[index]:
+                lines.append(line)
+        elif (re.fullmatch(r"Pinned loader validated: [0-9]{1,10} bytes, SHA-256 [0-9a-f]{64}", line) or
+              re.fullmatch(r"Staged [0-9]{1,10} / [0-9]{1,10} bytes", line) or
+              line == "Loader copied to 0x80108000 and verified by SHA-256 readback." or
+              line == _SHOFEL_LAUNCH_LINE):
+            lines.append(line)
+    return tuple(lines)
+
+
+_ENTRY_USB_PATH = re.compile(r"(?:[0-9]+-[0-9]+(?:\.[0-9]+)*|usb[0-9]+)")
+
+
+def _entry_usb_snapshot(found, root=None):
+    """Read only public USB IDs/topology, not names, serials or descriptors."""
+    snapshot: set[tuple[str, str, str]] = {
+        (RCM[0], RCM[1] if device["state"] == "rcm" else DFU[1], device["port"])
+        for device in found if device["state"] in ("rcm", "dfu")
+        and _ENTRY_USB_PATH.fullmatch(device["port"])}
+    if root is not None or sys.platform.startswith("linux"):
+        root = Path(root) if root is not None else Path("/sys/bus/usb/devices")
+        for path in root.glob("*"):
+            if not _ENTRY_USB_PATH.fullmatch(path.name):
+                continue
+            try:
+                pair = tuple((path / name).read_text().strip().lower()
+                             for name in ("idVendor", "idProduct"))
+            except OSError:
+                continue  # A disconnect can race the snapshot.
+            if all(re.fullmatch(r"[0-9a-f]{4}", value) for value in pair):
+                snapshot.add((pair[0], pair[1], path.name))
+    return sorted(snapshot)
+
+
+def _entry_record_usb(trace, found):
+    trace["polls"] += 1
+    elapsed = time.monotonic() - trace["started"]
+    for device in _entry_usb_snapshot(found):
+        first, _ = trace["seen"].get(device, (elapsed, elapsed))
+        trace["seen"][device] = (first, elapsed)
+
+
+def _entry_support_details(transcript, trace, code, stage, dfu_port=None):
+    revision = "unavailable (source or unstamped build)"
+    for folder in (ROOT, Path(getattr(sys, "_MEIPASS", ROOT)) / "runtime"):
+        try:
+            candidate = json.loads((folder / "release-manifest.json").read_text())["revision"]
+            if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{40}", candidate):
+                revision = candidate
+                break
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    before_dfu = {device["port"] for device in trace["before"] if device["state"] == "dfu"}
+    lines = ["Details for support", "Code: " + code, "Reference: " + trace["reference"],
+             "Stage: " + stage, "Wait started (UTC): " + trace["utc"],
+             "Wait ended (UTC): " + _utc_now(),
+             "Elapsed: {:.3f}s; limit: {:.3f}s".format(time.monotonic() - trace["started"], trace["timeout"]),
+             "APX path before launch: " + trace["port"],
+             "DFU path selected: " + (dfu_port or "none"),
+             "DFU devices before launch: " + str(len(before_dfu)),
+             "New DFU paths: " + str(len(trace["dfu"] - before_dfu)),
+             "USB snapshots: " + str(trace["polls"]),
+             "Toolkit build: " + revision,
+             "Python: {}.{}.{}".format(*sys.version_info[:3]),
+             "Helper capability: dfu-stage-launch=1",
+             "USB devices seen during wait: " + str(len(trace["seen"]))]
+    for (vid, pid, port), (first, last) in sorted(trace["seen"].items()):
+        lines.append("  {}:{} path={} first=+{:.3f}s last=+{:.3f}s".format(vid, pid, port, first, last))
+    if not trace["seen"]:
+        lines.append("  (none observed)")
+    lines += ["First/last times are offsets from wait start; brief USB appearances between snapshots can be missed.",
+              "Helper transcript (allowlisted):", *transcript]
+    return "\n".join(lines)
+
+
+def _entry_dfu_candidate(found, port, before, seen_dfu, other_rcm):
+    """Keep a path match; only infer a moved device from an unambiguous handoff."""
+    dfu = [device for device in found if device["state"] == "dfu"]
+    seen_dfu.update(device["port"] for device in dfu)
+    other_rcm.update(device["port"] for device in found
+                     if device["state"] == "rcm" and device["port"] != port)
+    current = select_device(found, port)
+    if current and current["state"] == "dfu":
+        return current  # The original same-path rule does not guess between devices.
+    if not dfu:
+        return None
+    reason = None
+    if any(device["state"] == "dfu" for device in before):
+        reason = "a DFU device was already connected before the launch"
+    elif len(seen_dfu) != 1:
+        reason = "more than one new DFU path appeared after the launch"
+    elif other_rcm:
+        reason = "another RCM/APX device was connected during this entry"
+    if reason:
+        raise DfuError("Cannot safely choose DFU on another USB port: " + reason +
+                       ". Disconnect other recovery devices, then try Enter DFU again. "
+                       "No partition operation was attempted.")
+    # Do not mistake another device for the target while its APX is still visible.
+    return dfu[0] if current is None else None
+
+
 def enter_shofel_dfu(port=None, shofel=None, loader=None, dfu_util=None,
                      timeout=120, confirm_meerkat_rev02=False):
-    """Start the pinned RAM loader through ShofEL, then confirm DFU on the same port."""
+    """Start the pinned RAM loader, then find and verify its DFU device."""
     if not confirm_meerkat_rev02:
         raise DfuError("Confirm the Meerkat Rev02 SDRAM profile before entering DFU through ShofEL.")
     if not 0 < timeout <= 600:
@@ -455,7 +575,8 @@ def enter_shofel_dfu(port=None, shofel=None, loader=None, dfu_util=None,
     if image.is_symlink() or not image.is_file():
         raise DfuError("Missing or symlinked RAM DFU loader image: " + str(image))
     image = image.resolve()
-    selected = select_device(devices(), port)
+    before = devices()
+    selected = select_device(before, port)
     if selected is None or selected["state"] != "rcm":
         raise DfuError("Connect the robot in RCM/APX before entering DFU through ShofEL.")
     port = selected["port"]
@@ -465,21 +586,68 @@ def enter_shofel_dfu(port=None, shofel=None, loader=None, dfu_util=None,
          "--confirm-meerkat-rev02", "--launch"],
         timeout=180, label="Loading the RAM DFU program", cwd=str(Path(executable).parent),
         byte_progress=True)
-    if "Starting verified ARM-state SPL at 0x80108000." not in output:
+    transcript = _entry_helper_transcript(output)
+    if transcript:
+        print("RAM loader helper details (allowlisted):\n" + "\n".join(transcript), flush=True)
+    if _SHOFEL_LAUNCH_LINE not in transcript:
         raise DfuError("ShofEL did not confirm the loader launch.")
 
-    print("Waiting for DFU on USB port " + port + "…", flush=True)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        current = select_device(devices(), port)
-        if current and current["state"] == "dfu":
-            names, _ = _settled_dfu_alternatives(dfu_util, port, deadline=deadline)
-            return {"port": port, "state": "dfu", "already_running": False,
-                    "loader_verified": True, "alternatives": names,
-                    "entry_transport": "ShofEL"}
-        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
-    raise DfuError("The RAM loader started, but DFU did not appear on USB port " +
-                   port + ". Check USB forwarding and the robot's connection.")
+    started = time.monotonic()
+    trace = {"started": started, "utc": _utc_now(), "timeout": timeout, "port": port,
+             "before": before, "dfu": set(), "seen": {}, "polls": 0,
+             "reference": "dfu-" + secrets.token_hex(6)}
+    print("Waiting for DFU (previous USB port " + port + "; watching all USB paths)…\n"
+          "Reference: " + trace["reference"], flush=True)
+    deadline = started + timeout
+    next_report = started + 5
+    other_rcm = {device["port"] for device in before
+                 if device["state"] == "rcm" and device["port"] != port}
+    code, stage, dfu_port = "DFU-WAIT-USB", "dfu-usb-wait", None
+
+    def poll():
+        nonlocal code, stage
+        code, stage = "DFU-WAIT-USB", "dfu-usb-wait"
+        found = devices()
+        _entry_record_usb(trace, found)
+        code = "DFU-WAIT-CHOICE"
+        return _entry_dfu_candidate(found, port, before, trace["dfu"], other_rcm)
+
+    try:
+        while time.monotonic() < deadline:
+            current = poll()
+            if current:
+                dfu_port = current["port"]
+                code, stage = "DFU-WAIT-PROFILE", "dfu-profile-check"
+                print("DFU appeared on USB port " + dfu_port + ". Checking the recovery loader…", flush=True)
+                names, _ = _settled_dfu_alternatives(dfu_util, dfu_port, deadline=deadline)
+                if dfu_port != port:
+                    # Settling can take seconds: fail closed if another device arrived meanwhile.
+                    checked = poll()
+                    if checked is None or checked["port"] != dfu_port:
+                        dfu_port = None
+                        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+                        continue
+                details = _entry_support_details(transcript, trace, "DFU-ENTRY-READY", "dfu-ready", dfu_port)
+                print(details, flush=True)
+                return {"port": dfu_port, "state": "dfu", "already_running": False,
+                        "loader_verified": True, "alternatives": names,
+                        "entry_transport": "ShofEL", "helper_transcript": transcript,
+                        "support_details": details}
+            if time.monotonic() >= next_report:
+                print("Waiting for DFU: {:.0f}s of {:g}s; {} USB snapshots, {} devices seen.".format(
+                    time.monotonic() - started, timeout, trace["polls"], len(trace["seen"])), flush=True)
+                next_report = time.monotonic() + 5
+            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+        code, stage = "DFU-WAIT-TIMEOUT", "dfu-usb-wait"
+        observed = ("DFU appeared, but a safe handoff from RCM/APX was not confirmed. " if trace["dfu"] else
+                    "DFU did not appear in the toolkit. ")
+        raise DfuError("The helper confirmed the RAM loader launch, but the wait ended after {:g}s. ".format(timeout) +
+                       observed + "Check the USB cable and USB forwarding, then try Enter DFU again. "
+                       "No partition operation was attempted. Copy Details for support from Show operation log.")
+    except DfuError as exc:
+        details = _entry_support_details(transcript, trace, code, stage, dfu_port)
+        print(details, flush=True)
+        raise DfuError(str(exc) + "\n\n" + details) from exc
 
 
 def dfu_alternatives(executable, port):
@@ -571,25 +739,118 @@ def _upload_var(dfu_util, port, destination):
         raise
 
 
+class UsbLinkTimeoutError(DfuError):
+    """A partition read stopped because a USB request got no reply."""
+
+
+# Alternatives whose next read uses one queued request after a USB-link timeout.
+_SLOW_READS_NAME = ".usb-slow-reads.json"
+# Printed by jibo_dfu_pipeline.py (LINK_TIMEOUT_MARKER) when it exits with EXIT_LINK_TIMEOUT.
+_LINK_TIMEOUT_LINE = re.compile(r"jibo-dfu-link-timeout alt=(\S+) block=(\d+) depth=(\d+) "
+                                r"block_size=(\d+) received=(\d+)")
+
+
+def _slow_reads():
+    try:
+        record = json.loads((BACKUP_ROOT / _SLOW_READS_NAME).read_text())
+        pending = record.get("alternatives", {})
+        return dict(pending) if isinstance(pending, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _set_slow_read(alternative, details=None):
+    """Arrange (details) or drop (None) a one-request-at-a-time next read."""
+    pending = _slow_reads()
+    if details is None and pending.pop(alternative, None) is None:
+        return
+    if details is not None:
+        pending[alternative] = details
+    path = BACKUP_ROOT / _SLOW_READS_NAME
+    if not pending:
+        path.unlink(missing_ok=True)
+        return
+    BACKUP_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _private_write(path, {"schema": 1, "kind": "jibo-usb-slow-reads", "alternatives": pending})
+
+
+def _usb_link_timeout_error(partition, match, slow, exc):
+    """Explain a USB-link timeout and arrange at most one slower read after DFU re-entry.
+
+    The loader may have served the lost request, and DFU_ABORT does not reset
+    its read cursor for a partition alternative, so the read is never repeated
+    in the same DFU session. A same-session attempt stalls at block 0 or ends
+    short; the helper refuses both.
+    """
+    _alternative, block, depth, block_size, _received = match.groups()
+    where = "DFU_UPLOAD block {} with {} request{} queued and {}-byte blocks".format(
+        block, depth, "" if depth == "1" else "s", block_size)
+    if slow:
+        try:
+            _set_slow_read(partition, None)
+        except OSError:
+            pass
+        message = ("Reading {} timed out again at DFU_UPLOAD block {} ({}-byte blocks), this "
+                   "time with one request at a time. The partial file was deleted. This read "
+                   "changed nothing on Jibo; if it was checking a restore or update, that write "
+                   "is not verified. The toolkit will not retry automatically. The cause of "
+                   "these USB-link timeouts is not known.").format(partition, block, block_size)
+    else:
+        message = ("Reading {} stopped: USB-link timeout at {}. The partial file was deleted. "
+                   "This read changed nothing on Jibo; if it was checking a restore or update, "
+                   "that write is not verified. Jibo's recovery loader cannot continue or "
+                   "restart this read in the same DFU session.").format(partition, where)
+        try:
+            _set_slow_read(partition, {"block": int(block), "depth": int(depth),
+                                       "block_size": int(block_size), "recorded_utc": _utc_now()})
+            message += (" Shut Jibo down, put him back in RCM mode (hold the RCM button while "
+                        "you turn him on), choose Enter DFU with ShofEL, then start the same "
+                        "backup, read, restore or update again: the toolkit will read {} once with one request "
+                        "at a time, which is slower.").format(partition)
+        except OSError:
+            message += (" Re-enter DFU from RCM mode before reading {} again. The toolkit could "
+                        "not record a slower next read.").format(partition)
+    return UsbLinkTimeoutError(message + "\n\n" + str(exc))
+
+
 def _upload_partition(dfu_util, port, partition, size, destination, alternative_size=None):
     """Read the first size bytes of one named DFU partition into a private local file.
 
     alternative_size is the partition's whole size when size is only a prefix.
+    After a USB-link timeout on this alternative its next read queues one
+    request at a time; that read clears the arrangement when it completes or
+    itself times out.
     """
     destination = Path(destination)
     destination.unlink(missing_ok=True)
+    slow = partition in _slow_reads()
     try:
-        run_with_progress(
-            _partition_transfer_argv(dfu_util, port, partition, "-U", destination, size,
-                                     alternative_size),
-            timeout=14400, label="Reading {} ({} bytes) from USB".format(partition, size),
-            progress_path=destination, progress_size=size)
+        if slow:
+            print("Reading {} with one request at a time after an earlier USB-link "
+                  "timeout.".format(partition), file=sys.stderr, flush=True)
+        try:
+            run_with_progress(
+                _partition_transfer_argv(dfu_util, port, partition, "-U", destination, size,
+                                         alternative_size, depth=1 if slow else None),
+                timeout=14400, label="Reading {} ({} bytes) from USB".format(partition, size),
+                progress_path=destination, progress_size=size)
+        except DfuError as exc:
+            match = _LINK_TIMEOUT_LINE.search(str(exc))
+            if match is None:
+                raise
+            raise _usb_link_timeout_error(partition, match, slow, exc) from exc
         if destination.stat().st_size != size:
             raise DfuError("Uploaded {} has {} bytes; expected {}.".format(
                 partition, destination.stat().st_size, size))
         destination.chmod(0o600)
         _chown_to_invoking_user(destination)
-        return _sha256_file(destination)
+        digest = _sha256_file(destination)
+        if slow:
+            try:
+                _set_slow_read(partition, None)
+            except OSError:
+                pass
+        return digest
     except (DfuError, OSError):
         destination.unlink(missing_ok=True)
         raise
@@ -2174,8 +2435,9 @@ def _select_factory_calibration_backup(device_tag, preferred, stock_var):
                 return backup
         except (DfuError, OSError, ValueError, TypeError):
             continue
-    raise DfuError("No verified var backup for this robot contains its identity and camera "
-                   "calibration. No partition write was attempted.")
+    raise DfuError("No verified var backup for this robot contains its identity and its own camera "
+                   "calibration (generic package camera files do not count). "
+                   "No partition write was attempted.")
 
 
 def _resolve_factory_fresh_var(device_tag, backup, stock, destination, port, dfu_util):
@@ -2192,7 +2454,7 @@ def _resolve_factory_fresh_var(device_tag, backup, stock, destination, port, dfu
             raise  # Scripted/CLI write approval does not authorize a network lookup.
         from jibo_calibration_restore import local_identity, build_fresh_var
         _verify_var_backup_for_robot(backup, device_tag)
-        local_identity(backup["image"])
+        local_identity(backup["image"], workdir=Path(destination).parent)
         identity = calibration_identity(port, dfu_util)
         download = session.lookup_for_fresh_setup(identity)
         if download is None:
@@ -2589,8 +2851,9 @@ def _prepare_partition_calibration(prepared, capacities, device_tag, workdir):
         for backup in _saved_calibration_partitions(device_tag, names, capacities):
             if selected is None:
                 selected = backup
-            with tempfile.TemporaryDirectory(prefix="calibration-check-", dir=workdir) as temp:
-                _spec, raw, _status, _metadata = images._calibration_item(backup["image"], key, temp)
+            with tempfile.TemporaryDirectory(prefix="calibration-check-", dir=workdir) as temp, \
+                    images._settled_image(backup["image"], temp) as settled:
+                _spec, raw, _status, _metadata = images._calibration_item(settled, key, temp)
             if raw is not None:
                 selected = backup
                 break
@@ -2618,9 +2881,9 @@ def _confirm_update_plan(plan, confirmation):
     return True
 
 
-def _hosted_space_precheck(metadata, out, var_capacity):
+def _hosted_space_precheck(metadata, out, var_capacity, replay_capacity=None):
     import jibo_flash_contract
-    required = jibo_flash_contract.workspace_bytes(metadata, var_capacity)
+    required = jibo_flash_contract.workspace_bytes(metadata, var_capacity, replay_capacity)
     volumes = {}
     for selected, budget in ((Path(out).expanduser().absolute() if out else BACKUP_ROOT,
                                required), (BACKUP_ROOT, var_capacity + 1024**3)):
@@ -2694,7 +2957,8 @@ def flash_update(package_path, var_policy=flash_policy.KEEP, port=None, dfu_util
                            'metadata_sha256': phoenix['_metadata_sha256'],
                            'var_policy': var_policy, 'image_notice': flash_policy.PHOENIX_LINE,
                            'scope': 'Userspace filesystems only; no boot0/boot1, BCT, GPT, fuses or universal brick recovery'}
-        _hosted_space_precheck(phoenix, out, capacities['var'])
+        replay_capacity = max(capacities[name] for name in ('var', 'rootfsA', 'rootfsB', 'skills'))
+        _hosted_space_precheck(phoenix, out, capacities['var'], replay_capacity)
     if dry_run:
         return plan
     print("\nFull-flash update plan:")

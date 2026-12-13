@@ -69,9 +69,9 @@ class SignatureTests(unittest.TestCase):
                          'e4af88d9b3fda8533f167c6b66dfd591cf0c8ba0b7885de84082baa575eaca53')
         self.assertEqual(c.CONTRACT['public_key'].encode('ascii'), public)
 
-    def test_shipped_toolkit_version_is_1_0_3(self):
+    def test_shipped_toolkit_version_is_1_0_4(self):
         import jibo_flash_contract as c
-        self.assertEqual(c.TOOLKIT_VERSION, '1.0.3')
+        self.assertEqual(c.TOOLKIT_VERSION, '1.0.5')
 
     def test_release_build_refuses_a_test_signed_index(self):
         import jibo_flash_contract as c

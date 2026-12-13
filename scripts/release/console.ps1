@@ -183,7 +183,7 @@ function Receive-ToolkitDownload([string]$Uri, [string]$OutFile, [long]$Expected
                 $message = "Downloading Ubuntu stalled: no bytes arrived for $IdleSeconds seconds. Check your internet connection, then reopen the toolkit."
                 Write-ToolkitLog 'stall' @{ step=$script:ToolkitStep; bytes=$bytes; error=$message }
                 if (Show-ToolkitSupportDialog $message -AllowWait) { Write-ToolkitLog 'keep-waiting' @{step=$script:ToolkitStep}; $idle.Restart() }
-                else { $error = New-Object TimeoutException $message; $error.Data['ToolkitStall'] = $true; throw $error }
+                else { $failure = New-Object TimeoutException $message; $failure.Data['ToolkitStall'] = $true; throw $failure }
             }
             Start-Sleep -Milliseconds 100
         }
@@ -502,10 +502,18 @@ public static class ToolkitSetupText {
         ToolkitFailureText f;
         if (text.StartsWith("WSL setup declined."))
             f = F("info", "Setup stopped", declined + " Windows\u2019 Linux support was not installed, and nothing was changed.", "Open the toolkit again when you are ready to install it.");
-        else if (text.StartsWith("Distribution setup declined."))
+        else if (text.StartsWith("Distribution setup declined.")) {
             f = F("info", "Setup stopped", declined + " Nothing was downloaded or installed.", "Open the toolkit again whenever you are ready to set up the toolkit\u2019s Linux.");
+            int readinessAt = text.IndexOf("Linux readiness failed:", System.StringComparison.Ordinal);
+            if (readinessAt >= 0) {
+                f.What += " " + text.Substring(readinessAt);
+                f.Try = "Keep your existing Linux and its files. Use Copy details to share the failed check with support before changing anything.";
+            }
+        }
         else if (text.StartsWith("USB setup declined."))
             f = F("info", "Setup stopped", declined + " USB support was not installed.", "The toolkit needs USB support to talk to Jibo. Open the toolkit again when you are ready to install it.");
+        else if (text.StartsWith("WSL setup requested. Restart Windows,"))
+            f = F("info", "Restart Windows to finish setup", "Windows finished this part of its Linux setup. The toolkit will continue after a restart.", "Save your work, restart Windows, then open " + Exe + " again. The toolkit will check WSL and continue setup; it will not restart this PC for you.");
         else if (text.StartsWith("WSL setup requested."))
             f = F("info", "Open the toolkit again to finish setup", "Windows finished installing its Linux support.", "If Windows asked you to restart, restart first. Then open " + Exe + " again to continue setup.");
         else if (text.StartsWith("usbipd-win setup finished."))
@@ -540,9 +548,12 @@ public static class ToolkitSetupText {
             f = F("error", "The download was damaged", "The downloaded Ubuntu file did not match the official one, so it was not used. Nothing was installed.", "Open the toolkit again to download it again.");
         else if (text.StartsWith("Ubuntu download failed"))
             f = F("error", "The download failed", "The Ubuntu download did not finish.", "Check your internet connection, then open the toolkit again.");
+        else if (text.StartsWith("Linux readiness failed:"))
+            f = F("error", "Linux is not ready for the toolkit", text,
+                "Keep this Linux and its files. Use Copy details to share the failed check and its command output with support before changing anything.");
         else if (text.StartsWith("The private Linux is not ready.") || text.StartsWith("Private Linux did not start") || text.StartsWith("Private Linux compatibility check failed"))
             f = F("error", "The toolkit\u2019s Linux is not working", "The toolkit\u2019s private Linux is installed but did not start correctly.",
-                "To set it up again, run wsl --unregister Jibo-DFU-Toolkit in PowerShell, then open the toolkit again. This deletes all files inside that Linux, including any backups saved there.");
+                "Keep this Linux and its files. Use Copy details to share the setup checks with support before changing anything.");
         else if (text.StartsWith("Private Linux storage already exists"))
             f = F("error", "An old toolkit Linux folder is in the way", "A folder from an earlier toolkit Linux already exists, so setup stopped instead of replacing it.",
                 "If you no longer need the files in it, move that folder somewhere else (its location is in the details), then open the toolkit again.");
@@ -2051,9 +2062,9 @@ function Invoke-ToolkitElevated([string]$File, [string]$Arguments, [double]$Time
         $installerMessage = "usbipd-win installer did not finish within $installerWait seconds after Windows approval. If its installer window is open, finish it. Otherwise install usbipd-win yourself: $script:ToolkitUsbipdManualInstall"
         if (-not (Wait-ToolkitProcess $process -TimeoutSeconds $TimeoutSeconds -AllowWait:$AllowWait -UserWaitSeconds $installerWait -UserWaitMessage $installerMessage)) {
             $code = 124
-            $error = New-Object TimeoutException "$script:ToolkitStep stalled: administrator command did not finish. Check Windows prompts, then restart Windows and reopen."
-            $error.Data['ToolkitStall'] = $true
-            throw $error
+            $failure = New-Object TimeoutException "$script:ToolkitStep stalled: administrator command did not finish. Check Windows prompts, then restart Windows and reopen."
+            $failure.Data['ToolkitStall'] = $true
+            throw $failure
         }
         $code = $process.ExitCode
         return [pscustomobject]@{ExitCode=$code}
@@ -2125,7 +2136,47 @@ function Stop-ToolkitProcess($Process) {
         if (-not $Process.HasExited) { throw }
     }
 }
-function Invoke-ToolkitNative([string]$File, [string[]]$Arguments, [double]$TimeoutSeconds = 120, [switch]$AllowWait) {
+# Read the WSL version probe while it runs: the inbox stub can print installation
+# advice and then wait for a key. Never send a key (that can approve an install).
+# Microsoft WSL's install.cpp also has a one-minute keypress wait; generic nonzero
+# exits, including -1, are not a unique "not installed" signal. See docs/release.md.
+$script:ToolkitWslProbeSource = @'
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+public sealed class ToolkitWslProbeOutput {
+    readonly StringBuilder text = new StringBuilder();
+    readonly object gate = new object();
+    public Task Completion { get; private set; }
+    public string Text { get { lock (gate) { return text.ToString(); } } }
+    public ToolkitWslProbeOutput(StreamReader reader) { Completion = Read(reader); }
+    async Task Read(StreamReader reader) {
+        var buffer = new char[512];
+        int count;
+        while ((count = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0) {
+            lock (gate) {
+                // Keep the first 16 KiB, where WSL emits its diagnostic. Continue
+                // draining both pipes even if an unexpected program is noisy.
+                int keep = System.Math.Min(count, 16384 - text.Length);
+                if (keep > 0) text.Append(buffer, 0, keep);
+            }
+        }
+    }
+}
+'@
+function Test-ToolkitWslSetupOutput([string]$Text) {
+    # The command spelling is invariant across localized WSL messages. Do not
+    # match "not installed" alone: a missing distro is not a missing WSL runtime.
+    $clean = $Text -replace "`0", ''
+    return ($clean -match '(?i)\bwsl\.exe[ \t]+--(?:install|update)(?=$|[\s''",;:)]|\.(?:\s|$))' -or
+        $clean -match '(?i)The Windows Subsystem for Linux is not installed\.' -or
+        $clean -match '\bWSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED\b')
+}
+function Invoke-ToolkitNative([string]$File, [string[]]$Arguments, [double]$TimeoutSeconds = 120, [switch]$AllowWait, [switch]$WatchWslSetup) {
+    # Early termination is allowed only for this read-only probe, never an
+    # install, distro command, or the USB helpers using this same capture helper.
+    if ($WatchWslSetup -and ([IO.Path]::GetFileName($File) -ine 'wsl.exe' -or $Arguments.Count -ne 1 -or $Arguments[0] -cne '--version')) { throw 'WSL setup detection is only allowed for wsl.exe --version.' }
+    if ($WatchWslSetup -and -not ('ToolkitWslProbeOutput' -as [type])) { Add-Type -TypeDefinition $script:ToolkitWslProbeSource }
     $started = [DateTime]::UtcNow
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $commandStep = $script:ToolkitStep
@@ -2152,37 +2203,85 @@ function Invoke-ToolkitNative([string]$File, [string[]]$Arguments, [double]$Time
     $info.StandardErrorEncoding = New-Object Text.UTF8Encoding($false)
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    $info.RedirectStandardInput = [bool]$WatchWslSetup
     $process = New-Object Diagnostics.Process
     $process.StartInfo = $info
     try {
-        $null = $process.Start()
-        # wsl --list uses UTF-16LE when redirected. StreamReader defaults to UTF-8;
-        # the existing Native NUL removal handles its ASCII distribution metadata.
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        $completed = Wait-ToolkitProcess $process -TimeoutSeconds $TimeoutSeconds -AllowWait:$AllowWait
-        # Pipe readers must also be bounded: descendants can inherit open handles.
-        $pipesComplete = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 2000)
-        $lines = @()
-        if ($stdout.IsCompleted -and -not $stdout.IsFaulted) { $lines += @(ConvertTo-ToolkitNativeLines $stdout.GetAwaiter().GetResult()) }
-        if ($stderr.IsCompleted -and -not $stderr.IsFaulted) { $lines += @(ConvertTo-ToolkitNativeLines $stderr.GetAwaiter().GetResult()) }
-        if (-not $completed -or -not $pipesComplete) {
-            $result = [pscustomobject]@{Output=$lines; ExitCode=124; TimedOut=$true; StartError="$commandStep stalled after $TimeoutSeconds seconds. $($script:ToolkitPolicy.Hint)"}
+        # .NET Framework creates StandardInput with Console.InputEncoding and
+        # AutoFlush during Start(), which can send a BOM before Close(). The WSL
+        # probe must receive EOF only, never even those unsolicited input bytes.
+        $inputEncoding = $null
+        try {
+            if ($WatchWslSetup -and [Console]::InputEncoding.GetPreamble().Length -gt 0) {
+                $inputEncoding = [Console]::InputEncoding
+                [Console]::InputEncoding = New-Object Text.UTF8Encoding($false)
+            }
+            $null = $process.Start()
+        } finally {
+            if ($null -ne $inputEncoding) { [Console]::InputEncoding = $inputEncoding }
+        }
+        if ($WatchWslSetup) {
+            $process.StandardInput.Close()
+            $probeOut = New-Object ToolkitWslProbeOutput($process.StandardOutput)
+            $probeErr = New-Object ToolkitWslProbeOutput($process.StandardError)
+            $setupRequired = $false; $completed = $true; $stoppedProbe = $false
+            while (-not $process.WaitForExit(100)) {
+                if ((Test-ToolkitWslSetupOutput $probeOut.Text) -or (Test-ToolkitWslSetupOutput $probeErr.Text)) {
+                    # Stop only the read-only probe that emitted the advice. No
+                    # installer has started, and no permission has been granted.
+                    Stop-ToolkitProcess $process
+                    $setupRequired = $true; $stoppedProbe = $true
+                    break
+                }
+                if (Test-ToolkitStall -ElapsedSeconds $timer.Elapsed.TotalSeconds -LimitSeconds $TimeoutSeconds) {
+                    Stop-ToolkitProcess $process
+                    $completed = $false
+                    break
+                }
+            }
+            $pipesComplete = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($probeOut.Completion, $probeErr.Completion), 2000)
+            $outLines = @(ConvertTo-ToolkitNativeLines $probeOut.Text)
+            $errLines = @(ConvertTo-ToolkitNativeLines $probeErr.Text)
+            $lines = $outLines + $errLines
+            # A normally exiting stub can emit the same message between polls.
+            $setupRequired = $setupRequired -or (Test-ToolkitWslSetupOutput $probeOut.Text) -or (Test-ToolkitWslSetupOutput $probeErr.Text)
+            if (-not $pipesComplete -or (-not $completed -and -not $setupRequired)) {
+                $result = [pscustomobject]@{Output=$lines; Stdout=$outLines; Stderr=$errLines; ExitCode=124; TimedOut=$true; WslSetupRequired=$false; StartError="$commandStep stalled after $TimeoutSeconds seconds. $($script:ToolkitPolicy.Hint)"}
+            } else {
+                $result = [pscustomobject]@{Output=$lines; Stdout=$outLines; Stderr=$errLines; ExitCode=$(if ($stoppedProbe) {$null} else {$process.ExitCode}); TimedOut=$false; WslSetupRequired=$setupRequired; StartError=$null}
+            }
         } else {
-            $result = [pscustomobject]@{Output=$lines; ExitCode=$process.ExitCode; TimedOut=$false; StartError=$null}
+            # wsl --list uses UTF-16LE when redirected. StreamReader defaults to UTF-8;
+            # the existing Native NUL removal handles its ASCII distribution metadata.
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            $completed = Wait-ToolkitProcess $process -TimeoutSeconds $TimeoutSeconds -AllowWait:$AllowWait
+            # Pipe readers must also be bounded: descendants can inherit open handles.
+            $pipesComplete = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 2000)
+            $outLines = @(); $errLines = @()
+            if ($stdout.IsCompleted -and -not $stdout.IsFaulted) { $outLines = @(ConvertTo-ToolkitNativeLines $stdout.GetAwaiter().GetResult()) }
+            if ($stderr.IsCompleted -and -not $stderr.IsFaulted) { $errLines = @(ConvertTo-ToolkitNativeLines $stderr.GetAwaiter().GetResult()) }
+            # Output remains stdout followed by stderr for existing callers.
+            # Machine-data consumers must not parse diagnostic stderr as data.
+            $lines = $outLines + $errLines
+            if (-not $completed -or -not $pipesComplete) {
+                $result = [pscustomobject]@{Output=$lines; Stdout=$outLines; Stderr=$errLines; ExitCode=124; TimedOut=$true; StartError="$commandStep stalled after $TimeoutSeconds seconds. $($script:ToolkitPolicy.Hint)"}
+            } else {
+                $result = [pscustomobject]@{Output=$lines; Stdout=$outLines; Stderr=$errLines; ExitCode=$process.ExitCode; TimedOut=$false; StartError=$null}
+            }
         }
     } catch {
         $stalled = [bool]$_.Exception.Data['ToolkitStall']
-        $result = [pscustomobject]@{Output=@(); ExitCode=$(if ($stalled) {124} else {1}); TimedOut=$stalled; StartError=$_.Exception.Message}
+        $result = [pscustomobject]@{Output=@(); Stdout=@(); Stderr=@(); ExitCode=$(if ($stalled) {124} else {1}); TimedOut=$stalled; StartError=$_.Exception.Message}
     } finally {
         $process.Dispose()
         if ($result) {
-            $output = if ($result.ExitCode -ne 0) { ($result.Output -join "`n") } else { '' }
+            $output = if ($result.WslSetupRequired -or $result.ExitCode -ne 0) { ($result.Output -join "`n") } else { '' }
             # Redact BEFORE truncating: otherwise a long secret could lose its key.
             $output = Protect-ToolkitText $output
             # Keep useful diagnostics bounded; never persist argument lists.
             if ($output.Length -gt 8000) { $output = $output.Substring($output.Length - 8000) }
-            Write-ToolkitLog 'command-end' @{ step=$commandStep; command=[IO.Path]::GetFileName($File); start_utc=$started.ToString('o'); end_utc=[DateTime]::UtcNow.ToString('o'); duration_seconds=[Math]::Round($timer.Elapsed.TotalSeconds,3); result=$(if ($result.TimedOut) { 'stalled' } elseif ($result.ExitCode -eq 0) { 'ok' } else { 'failed' }); exit_code=$result.ExitCode; error=[string]$result.StartError; output=$output }
+            Write-ToolkitLog 'command-end' @{ step=$commandStep; command=[IO.Path]::GetFileName($File); start_utc=$started.ToString('o'); end_utc=[DateTime]::UtcNow.ToString('o'); duration_seconds=[Math]::Round($timer.Elapsed.TotalSeconds,3); result=$(if ($result.TimedOut) { 'stalled' } elseif ($result.WslSetupRequired) { 'setup-required' } elseif ($result.ExitCode -eq 0) { 'ok' } else { 'failed' }); exit_code=$result.ExitCode; error=[string]$result.StartError; output=$output }
         }
     }
     return $result

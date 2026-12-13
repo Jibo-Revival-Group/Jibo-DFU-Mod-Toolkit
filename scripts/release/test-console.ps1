@@ -1,6 +1,16 @@
 # Synthetic console/WSL lifecycle; never invokes Win32, WSL, installers or USB.
 param([string]$BootstrapPath = (Join-Path $PSScriptRoot 'bootstrap.ps1'), [string]$Case = 'classic')
 $ErrorActionPreference = 'Stop'
+function Wait-ToolkitFixtureInteraction([string]$Kind, [double]$TimeoutSeconds = 5, [scriptblock]$ReadEvents = { [ToolkitSetupStatus]::DrainEvents() }) {
+    # Observe the UI queue, not a presumed number of 100 ms timer ticks. A busy
+    # native runner can delay a healthy tick past the old 300/500 ms sleeps.
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        if (@(& $ReadEvents | Where-Object Kind -eq $Kind).Count) { return }
+        if ($deadline.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw "Real UI timer $Kind deadline expired after $TimeoutSeconds seconds" }
+        Start-Sleep -Milliseconds 25
+    }
+}
 if ($Case -eq 'setup-questions') {
     . (Join-Path (Split-Path $BootstrapPath) 'console.ps1')
     $source = [IO.File]::ReadAllText((Join-Path (Split-Path $BootstrapPath) 'console.ps1'))
@@ -28,8 +38,7 @@ if ($Case -eq 'setup-questions') {
             $model = [ToolkitSetupStatus].GetField('question',$flags).GetValue($null)
             $clock = [ToolkitSetupStatus].GetField('clock',$flags).GetValue($null)
             $model.Begin('Reminder fixture', $clock.Elapsed.TotalSeconds - [ToolkitQuestionState]::ReminderSeconds - 1)
-            Start-Sleep -Milliseconds 300
-            if (@([ToolkitSetupStatus]::DrainEvents() | Where-Object Kind -eq 'question-reminder').Count -lt 1) { throw 'Real UI timer did not remind' }
+            Wait-ToolkitFixtureInteraction -Kind question-reminder
             [ToolkitSetupStatus]::AnswerQuestion('closed')
             if ([ToolkitSetupStatus]::QuestionPending -or [ToolkitSetupStatus]::LastAnswer -ne 'closed' -or $view.Title.Text -ne 'You closed the question' -or $view.Description.Text -notmatch 'counts as') { throw 'Closed question state/text was lost' }
             [ToolkitSetupStatus]::UserWait($true, 'Waiting for you: approve Windows. Look for a flashing shield icon on the taskbar.')
@@ -65,6 +74,95 @@ if ($Case -eq 'setup-feedback') {
     } finally { Stop-ToolkitSetup; if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp } }
     exit 0
 }
+if ($Case -eq 'wsl-prerequisite') {
+    . (Join-Path (Split-Path $BootstrapPath) 'console.ps1')
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('dfu-wsl-probe-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory $tmp | Out-Null
+    try {
+        Initialize-ToolkitLog -Root $tmp -Build ('d' * 40)
+        Set-ToolkitStep 'Checking Windows and WSL'
+        $fake = Join-Path $tmp 'wsl.exe'
+        if ($env:OS -eq 'Windows_NT') {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Threading;
+public class WslMissingFixture {
+    public static void Main(string[] args) {
+        if (args.Length != 1 || args[0] != "--version") Environment.Exit(91);
+        string mode = Environment.GetEnvironmentVariable("TOOLKIT_WSL_FIXTURE");
+        // A noninteractive probe must close stdin, never approve the stub by key.
+        if (Console.In.ReadToEnd().Length != 0) Environment.Exit(93);
+        string text = "The Windows Subsystem for Linux is not installed. You can install by running 'wsl.exe --install'.\r\n";
+        if (mode == "localized") text = "Installez avec 'wsl.exe --install'.\r\n";
+        if (mode == "update") text = "Windows Subsystem for Linux must be updated. Run 'wsl.exe --update'.\r\n";
+        if (mode == "ready") text = "WSL version: 2.6.1\r\nWSLg version: 1.0.73\r\n";
+        if (mode == "error") text = "Access is denied.\r\n";
+        if (mode == "hang") text = "Waiting for an unrecognized service\r\n";
+        if (mode == "split") text = new string(' ', 500) + text;
+        byte[] data = (mode == "utf8" ? Encoding.UTF8 : Encoding.Unicode).GetBytes(text);
+        var output = mode == "stderr" ? Console.OpenStandardError() : Console.OpenStandardOutput();
+        output.Write(data, 0, data.Length); output.Flush();
+        if (mode == "ready") Environment.Exit(0);
+        if (mode == "error") Environment.Exit(17);
+        if (mode == "missing-exit") Environment.Exit(7);
+        Thread.Sleep(60000); Environment.Exit(92);
+    }
+}
+'@ -OutputAssembly $fake -OutputType ConsoleApplication
+        } else {
+            [IO.File]::WriteAllText($fake, @'
+#!/usr/bin/python3
+import os, sys, time
+assert sys.argv[1:] == ['--version']
+assert sys.stdin.read() == ''
+mode = os.environ['TOOLKIT_WSL_FIXTURE']
+text = "The Windows Subsystem for Linux is not installed. You can install by running 'wsl.exe --install'.\r\n"
+text = {'localized': "Installez avec 'wsl.exe --install'.\r\n",
+        'update': "Windows Subsystem for Linux must be updated. Run 'wsl.exe --update'.\r\n",
+        'ready': 'WSL version: 2.6.1\r\nWSLg version: 1.0.73\r\n',
+        'error': 'Access is denied.\r\n',
+        'hang': 'Waiting for an unrecognized service\r\n'}.get(mode, text)
+if mode == 'split': text = ' ' * 500 + text
+os.write(2 if mode == 'stderr' else 1, text.encode('utf-8' if mode == 'utf8' else 'utf-16-le'))
+if mode in ('ready', 'error', 'missing-exit'): sys.exit({'ready': 0, 'error': 17, 'missing-exit': 7}[mode])
+time.sleep(60)
+sys.exit(92)
+'@)
+            & chmod +x $fake
+        }
+        foreach ($mode in @('stdout','stderr','utf8','localized','update','split','missing-exit','ready','error','hang')) {
+            $env:TOOLKIT_WSL_FIXTURE = $mode
+            $result = Invoke-ToolkitNative -File $fake -Arguments @('--version') -TimeoutSeconds 4 -WatchWslSetup
+            if ($mode -eq 'hang') {
+                if (-not $result.TimedOut -or $result.ExitCode -ne 124 -or $result.WslSetupRequired) { throw 'Unrecognized WSL hang was misclassified as an install prompt' }
+            } elseif ($mode -in @('ready','error')) {
+                $expected = if ($mode -eq 'ready') {0} else {17}
+                if ($result.TimedOut -or $result.WslSetupRequired -or $result.ExitCode -ne $expected) { throw 'Ordinary WSL output/exit changed' }
+            } else {
+                if (-not $result.WslSetupRequired -or $result.TimedOut) { throw "Missing WSL waited for the stub prompt instead of offering installation ($mode): $($result | ConvertTo-Json -Compress)" }
+                if (($result.Output -join ' ') -notmatch 'wsl.exe --(install|update)') { throw 'Probe lost its diagnostic' }
+                if ($mode -eq 'missing-exit') {
+                    if ($null -ne $result.ExitCode -and $result.ExitCode -ne 7) { throw 'Normally exiting probe lost its real status' }
+                } elseif ($null -ne $result.ExitCode) { throw 'Early probe invented a native exit code' }
+            }
+            Write-Output "PASS WSL probe: $mode"
+        }
+        foreach ($wrongArgs in @(@('--install','--no-distribution'), @('--distribution','Ubuntu','--exec','true'))) {
+            $refused = $false
+            try { Invoke-ToolkitNative -File $fake -Arguments $wrongArgs -WatchWslSetup | Out-Null } catch { $refused = $true }
+            if (-not $refused) { throw 'Streaming WSL setup detection reached a non-probe command' }
+        }
+        if (Test-ToolkitWslSetupOutput 'A Linux distribution is not installed.') { throw 'A missing distro was confused with missing WSL' }
+        $events = @(Get-Content $script:ToolkitLogPath | ForEach-Object { $_ | ConvertFrom-Json })
+        if (@($events | Where-Object event -eq 'stall').Count) { throw 'Missing WSL was logged as a stall' }
+        Add-Type -TypeDefinition $script:ToolkitQuestionModelSource
+        $restart = [ToolkitSetupText]::Failure('WSL setup requested. Restart Windows, then reopen Jibo-DFU-Windows-x64.exe to continue setup.', $false)
+        if ($restart.Tone -ne 'info' -or $restart.Headline -notmatch '^Restart Windows' -or $restart.Try -match '^If' -or $restart.Try -notmatch 'Save your work') { throw 'Successful WSL install did not show a clear save/restart/reopen message' }
+        Write-Output "PASS console: $Case"
+    } finally { Remove-Item Env:TOOLKIT_WSL_FIXTURE -ErrorAction SilentlyContinue; if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp } }
+    exit 0
+}
 if ($Case -eq 'setup-stalls') {
     . (Join-Path (Split-Path $BootstrapPath) 'console.ps1')
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('dfu-stalls-' + [guid]::NewGuid().ToString('N'))
@@ -94,10 +192,9 @@ if ($Case -eq 'setup-stalls') {
     } finally { Remove-Item -Recurse -Force $tmp }
     exit 0
 }
-# The setup window must never cover a window the user has to work in (the usbipd-win
-# or WSL installer, a UAC prompt). Owner report on build d04ed3c: the installer
-# opened underneath the TopMost setup window and even a taskbar click could not
-# raise it. Portable source checks everywhere; real windows and z-order on Windows.
+# The setup window must not cover the usbipd-win or WSL installer or a UAC prompt.
+# A TopMost setup window can prevent a taskbar click from raising the installer.
+# Check source on all platforms and real window stacking on Windows.
 $script:ToolkitZOrderFixtureSource = @'
 using System;
 using System.Drawing;
@@ -208,15 +305,14 @@ if ($Case -eq 'setup-wait-behind') {
             Start-Sleep -Milliseconds 300
             if ($window.TopMost -or [ToolkitZOrderFixture]::TopMostStyle($setup)) { throw 'The setup window is TopMost while waiting for the installer' }
             if (-not [ToolkitZOrderFixture]::Above([ToolkitZOrderFixture]::Installer, $setup)) { throw 'Starting the installer wait put the setup window in front of the installer' }
-            # The owner clicks the installer on the taskbar: it must come to the front.
+            # Clicking the installer on the taskbar must bring it to the front.
             [ToolkitZOrderFixture]::Raise()
             if (-not [ToolkitZOrderFixture]::Above([ToolkitZOrderFixture]::Installer, $setup)) { throw 'A taskbar click could not bring the installer in front of the setup window' }
             $foreground = [ToolkitZOrderFixture]::GetForegroundWindow()
             # Fire the 60-second wait reminder now (real UI timer, back-dated clock).
             $clock = [ToolkitSetupStatus].GetField('clock',$flags).GetValue($null)
             [ToolkitSetupStatus].GetField('lastExternalAttention',$flags).SetValue($null, $clock.Elapsed.TotalSeconds - [ToolkitQuestionState]::ReminderSeconds - 1)
-            Start-Sleep -Milliseconds 500
-            if (@([ToolkitSetupStatus]::DrainEvents() | Where-Object Kind -eq 'user-wait-reminder').Count -lt 1) { throw 'Real UI timer did not send the wait reminder' }
+            Wait-ToolkitFixtureInteraction -Kind user-wait-reminder
             if ($window.TopMost -or [ToolkitZOrderFixture]::TopMostStyle($setup)) { throw 'The wait reminder made the setup window TopMost' }
             if (-not [ToolkitZOrderFixture]::Above([ToolkitZOrderFixture]::Installer, $setup)) { throw 'The wait reminder put the setup window in front of the installer' }
             if ($foreground -eq [ToolkitZOrderFixture]::Installer -and [ToolkitZOrderFixture]::GetForegroundWindow() -ne $foreground) { throw 'The wait reminder took the focus from the installer' }
@@ -234,8 +330,7 @@ if ($Case -eq 'setup-wait-behind') {
             if (-not [ToolkitZOrderFixture]::Above([ToolkitZOrderFixture]::Installer, $setup)) { throw 'Another window could not come in front of a question' }
             $model = [ToolkitSetupStatus].GetField('question',$flags).GetValue($null)
             $model.Begin('Set up Linux?', $clock.Elapsed.TotalSeconds - [ToolkitQuestionState]::ReminderSeconds - 1)
-            Start-Sleep -Milliseconds 500
-            if (@([ToolkitSetupStatus]::DrainEvents() | Where-Object Kind -eq 'question-reminder').Count -lt 1) { throw 'Real UI timer did not send the question reminder' }
+            Wait-ToolkitFixtureInteraction -Kind question-reminder
             if ($window.TopMost -or -not [ToolkitZOrderFixture]::Above([ToolkitZOrderFixture]::Installer, $setup)) { throw 'The question reminder put the setup window in front' }
             [ToolkitSetupStatus]::AnswerQuestion('closed')
         } finally { [ToolkitZOrderFixture]::Close(); Stop-ToolkitSetup }
@@ -318,37 +413,132 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+public class ToolkitFixtureIdleClock {
+    long origin = ToolkitHttpFixture.Milliseconds;
+    public static ToolkitFixtureIdleClock StartNew() { return new ToolkitFixtureIdleClock(); }
+    public void Restart() {
+        origin = ToolkitHttpFixture.Milliseconds;
+        ToolkitHttpFixture.Current.ClockRestarts++;
+    }
+    public TimeSpan Elapsed {
+        get {
+            ToolkitHttpFixture.Current.AdvanceHeldResponse();
+            return TimeSpan.FromMilliseconds(ToolkitHttpFixture.Milliseconds - origin);
+        }
+    }
+}
 public class ToolkitHttpFixture : IDisposable {
     readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+    readonly ManualResetEvent stopped = new ManualResetEvent(false);
+    readonly object gate = new object();
+    readonly string mode;
+    static long milliseconds;
+    long observedBytes, sentBytes;
+    int byteObservations, idleGap;
+    volatile bool holdingResponse;
     TcpClient client;
+    Thread thread;
+    public string Error;
+    public int ClockRestarts, PresentationEvents;
+    public static ToolkitHttpFixture Current;
+    public static long Milliseconds { get { return Interlocked.Read(ref milliseconds); } }
+    public long ObservedBytes { get { lock (gate) { return observedBytes; } } }
+    public int ByteObservations { get { lock (gate) { return byteObservations; } } }
+    public long SentBytes { get { return Interlocked.Read(ref sentBytes); } }
+    public bool IdleGapApplied { get { return Interlocked.CompareExchange(ref idleGap, 0, 0) != 0; } }
     public int Port { get { return ((IPEndPoint)listener.LocalEndpoint).Port; } }
+    public void Observe(int percent) {
+        // Presentation is an observation only. It never releases a body write:
+        // WebClient may buffer/coalesce progress before the UI samples it.
+        if (percent > 0 && percent < 100) PresentationEvents++;
+    }
+    public void ObserveBytes(long bytes) {
+        lock (gate) {
+            if (bytes > observedBytes) {
+                observedBytes = bytes; byteObservations++;
+                // Advance the injected clock at a REAL consumer-byte observation,
+                // before the real consumer restarts its idle clock. One interval
+                // exceeds the 0.4s threshold: omitting Restart must fail active.
+                Interlocked.Add(ref milliseconds, 500);
+            }
+        }
+    }
+    public void AdvanceHeldResponse() {
+        // Only refusal modes manufacture inactivity. For body-idle, first prove
+        // the real consumer received bytes and restarted its clock. Header-idle
+        // requires an accepted request but deliberately supplies no response.
+        // The one-shot gap must strictly exceed the 0.4s threshold: .NET
+        // Framework reads exactly 400 ms as TotalSeconds 0.39999999999999997.
+        if (holdingResponse && (mode == "headers" || (ObservedBytes > 0 && ClockRestarts > 0)) &&
+            Interlocked.CompareExchange(ref idleGap, 1, 0) == 0)
+            Interlocked.Add(ref milliseconds, 500);
+    }
     public ToolkitHttpFixture(string mode) {
+        this.mode = mode; Current = this;
+        Interlocked.Exchange(ref milliseconds, 0);
         listener.Start();
-        var thread = new Thread(delegate() {
+        thread = new Thread(delegate() {
             try {
                 using (client = listener.AcceptTcpClient()) {
                     var stream = client.GetStream();
                     stream.Read(new byte[4096], 0, 4096);
-                    if (mode == "headers") Thread.Sleep(2000);
+                    // Deliberate transport startup delay, not virtual idle time.
+                    if (mode == "active" && stopped.WaitOne(600)) return;
+                    if (mode == "headers") {
+                        holdingResponse = true;
+                        if (!stopped.WaitOne(5000) && !IdleGapApplied) throw new Exception("Header refusal was not observed");
+                        return;
+                    }
                     byte[] header = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 524288\r\nConnection: close\r\n\r\n");
                     stream.Write(header, 0, header.Length);
                     byte[] block = new byte[65536];
                     for (int i = 0; i < 8; i++) {
                         stream.Write(block, 0, block.Length); stream.Flush();
-                        Thread.Sleep(mode == "idle" ? 2000 : 100);
+                        Interlocked.Add(ref sentBytes, block.Length);
+                        if (mode == "idle" && i == 3) {
+                            holdingResponse = true;
+                            if (!stopped.WaitOne(5000) && !IdleGapApplied) throw new Exception("Body refusal was not observed");
+                            return;
+                        }
+                        // Pace the real response to expose intermediate samples,
+                        // but NEVER wait for a presentation callback or assume a
+                        // one-to-one relation between writes and progress events.
+                        if (i < 7 && stopped.WaitOne(100)) return;
                     }
                 }
-            } catch { } // Client cancellation is the idle test's expected result.
+            } catch (Exception e) { if (!stopped.WaitOne(0)) Error = e.Message; }
         });
         thread.IsBackground = true; thread.Start();
     }
-    public void Dispose() { listener.Stop(); if (client != null) client.Close(); }
+    public void Dispose() {
+        stopped.Set(); listener.Stop(); if (client != null) client.Close();
+        if (!thread.Join(1000)) throw new Exception("Download fixture thread survived cleanup");
+        stopped.Dispose();
+    }
 }
 '@
+    # Instrument only the inactivity clock and a raw byte-sample observation in a
+    # process-local copy of the REAL consumer. Keep the 0.4s fixture threshold,
+    # 120s product default, WebClient, transfer, presentation and cancellation.
+    # Refusal holds retain their 5s cap and the Python caller retains its 30s cap.
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $BootstrapPath) 'console.ps1'), [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw ($errors | Out-String) }
+    $downloadSource = @($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Receive-ToolkitDownload'}, $true))[0].Extent.Text
+    $clockLine = '$idle = [Diagnostics.Stopwatch]::StartNew()'
+    if ($downloadSource.Split(@($clockLine), [StringSplitOptions]::None).Count -ne 2) { throw 'Idle-clock injection did not match exactly once' }
+    $sampleLine = '$bytes = $transfer.Bytes'
+    if ($downloadSource.Split(@($sampleLine), [StringSplitOptions]::None).Count -ne 2) { throw 'Byte observation did not match exactly once' }
+    $downloadSource = $downloadSource.Replace($sampleLine, $sampleLine + '; $server.ObserveBytes($bytes)')
+    Invoke-Expression $downloadSource.Replace($clockLine, '$idle = [ToolkitFixtureIdleClock]::StartNew()')
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('dfu-download-' + [guid]::NewGuid().ToString('N'))
     Initialize-ToolkitLog -Root $tmp -Build ('d' * 40)
     function Show-ToolkitSupportDialog { param($Message, [switch]$AllowWait); return $false }
-    function Update-ToolkitSetup { param($Text,$Detail,$Percent); if ($Percent -gt 0 -and $Percent -lt 100) { $script:intermediate++ } }
+    function Update-ToolkitSetup {
+        param($Text,$Detail,$Percent)
+        if ($Percent -gt 0 -and $Percent -lt 100) { $script:intermediate++ }
+        if ($server) { $server.Observe([int]$Percent) }
+    }
     try {
         foreach ($mode in @('active','idle','headers')) {
             $script:intermediate = 0
@@ -362,7 +552,20 @@ public class ToolkitHttpFixture : IDisposable {
                 if ($stalled -ne ($mode -ne 'active')) { throw "Wrong download result: $mode" }
                 if ($mode -eq 'active' -and ($script:intermediate -lt 1 -or (Get-Item $file).Length -ne 524288)) { throw 'Download lacked real byte progress' }
                 if ($stalled -and (Test-Path $file)) { throw 'Stalled download was not removed' }
+                if ($mode -eq 'active') {
+                    if ($server.ByteObservations -lt 1 -or $server.ClockRestarts -ne $server.ByteObservations -or [ToolkitHttpFixture]::Milliseconds -lt 500 -or $server.IdleGapApplied) { throw 'Active bytes did not exercise the real idle-clock reset' }
+                    $hasher = [Security.Cryptography.SHA256]::Create()
+                    try { $expectedHash = [BitConverter]::ToString($hasher.ComputeHash((New-Object byte[] 524288))).Replace('-', '') }
+                    finally { $hasher.Dispose() }
+                    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expectedHash) { throw 'Downloaded bytes differ from the loopback body' }
+                }
+                if ($mode -eq 'idle' -and ($server.ObservedBytes -le 0 -or $server.ClockRestarts -lt 1 -or -not $server.IdleGapApplied)) { throw 'Idle clock advanced before first-byte progress' }
+                if ($mode -eq 'headers' -and ($server.ObservedBytes -ne 0 -or $server.ClockRestarts -ne 0 -or -not $server.IdleGapApplied)) { throw 'Header-idle refusal did not observe an empty accepted response' }
             } finally { $server.Dispose() }
+            if ($server.Error) { throw ('Download fixture failed: ' + $server.Error) }
+            if ($mode -eq 'active' -and $server.SentBytes -ne 524288) { throw 'Active producer did not send the complete body' }
+            if ($mode -eq 'idle' -and $server.SentBytes -ne 262144) { throw 'Body-idle producer did not hold a partial response' }
+            Write-Output ('PASS download observation: mode={0}; bytes={1}; samples={2}; resets={3}; presentation={4}; virtual_ms={5}' -f $mode, $server.ObservedBytes, $server.ByteObservations, $server.ClockRestarts, $server.PresentationEvents, [ToolkitHttpFixture]::Milliseconds)
         }
         Write-Output "PASS console: $Case"
     } finally { Remove-Item -Recurse -Force $tmp }
@@ -403,17 +606,11 @@ exit 7
     exit 0
 }
 if ($Case -eq 'native-distro-select') {
-    # Root cause (TOOLKIT-FIX2 bug 1): run.ps1's Get-Wsl2Distributions regex
-    # matches its row pattern per ITEM. The real windowless Invoke-ToolkitNative
-    # must still hand it one array entry per output line -- not the whole
-    # multi-line stdout blob as a single string -- or Select-Distribution finds
-    # 0 distros and throws, which bootstrap.ps1 reports as "USB handoff failed
-    # or administrator approval was declined." Exercise run.ps1's REAL
-    # Get-Wsl2Distributions/Select-Distribution through the REAL
-    # Invoke-ToolkitNative against a fake wsl.exe that writes a realistic
-    # multi-line `wsl --list --verbose` table UTF-16LE-encoded (what wsl.exe
-    # does when its output is redirected). Also prove multi-line usbipd `state`
-    # JSON still parses through the same capture.
+    # Get-Wsl2Distributions matches one row per output item. Preserve that shape
+    # through Invoke-ToolkitNative so Select-Distribution can find each distro.
+    # Exercise both functions with a fixture that emits the same UTF-16LE table
+    # as redirected `wsl --list --verbose`. Also parse multi-line usbipd `state`
+    # JSON through the same capture.
     $root = Split-Path (Split-Path (Split-Path $BootstrapPath))
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('dfu-native-distro-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -490,7 +687,7 @@ if ($Case -eq 'all') {
     $hostBinary = (Get-Process -Id $PID).Path
     $passed = 0
     $failed = 0
-    foreach ($scenario in @('setup-questions','setup-wait-behind','support-not-topmost','setup-feedback','setup-stalls','installer-wait','setup-download','native-status','native-command','native-distro-select','classic','terminal','gui-success','gui-failed','never-ready','watcher-failed','monitor-failed','show-console','setup-decline','gui-start-failed','cleanup-failed','monitor-prompt','terminal-failed','hide-fallback','watcher-exit-race','monitor-exit-race','gui-handle','watcher-handle','gui-code-unavailable','window-copy','window-missing','display-copy-preflight','display-copy-repaired')) {
+    foreach ($scenario in @('setup-questions','setup-wait-behind','support-not-topmost','setup-feedback','setup-stalls','wsl-prerequisite','installer-wait','setup-download','native-status','native-command','native-distro-select','classic','terminal','gui-success','gui-failed','never-ready','watcher-failed','monitor-failed','show-console','setup-decline','gui-start-failed','cleanup-failed','monitor-prompt','terminal-failed','hide-fallback','watcher-exit-race','monitor-exit-race','gui-handle','watcher-handle','gui-code-unavailable','window-copy','window-missing','display-copy-preflight','display-copy-repaired')) {
         $ErrorActionPreference = 'Continue'
         & $hostBinary -NoProfile -File $PSCommandPath -BootstrapPath $BootstrapPath -Case $scenario
         $code = $LASTEXITCODE

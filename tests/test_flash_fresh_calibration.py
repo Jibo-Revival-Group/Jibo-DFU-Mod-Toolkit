@@ -99,13 +99,13 @@ def test_real_ext4_fresh_backup_then_write_exact_policy_bytes(tmp_path, policy, 
     from contextlib import ExitStack
     from types import SimpleNamespace
     import jibo_images as images
-    from calibration_support import make_image, FILES, PATHS, IDENTITY, POINTERCAL, FACTORY_RECORD
+    from calibration_support import make_image, FILES, GENERIC_CAMERA, PATHS, IDENTITY, POINTERCAL, FACTORY_RECORD
     from test_updates import compact_set
     entries = {PATHS[k]: FILES[k] for k in ('left','right','inter_camera','imu','audio')}
     entries.update({'/jibo/identity.json': IDENTITY, '/jibo/credentials.json': b'{"region":"api"}',
                     '/etc/wpa_supplicant.conf': b'network={ssid="Test"}', '/jibo/user.txt': b'private'})
     backup_img = make_image(tmp_path, 'backup.img', entries)
-    stock_entries = {PATHS[k]: FILES[k] for k in ('left', 'right', 'inter_camera')}
+    stock_entries = {PATHS[k]: GENERIC_CAMERA[k] for k in ('left', 'right', 'inter_camera')}
     stock_entries['/jibo/mode.json'] = b'{"mode":"oobe"}'
     stock = make_image(tmp_path, 'stock.img', stock_entries)
     tag = 'serial-sha256:' + 'a' * 64
@@ -294,13 +294,23 @@ def test_cli_unsafe_needs_flag_and_typed_confirmation_not_blanket_yes(command):
 
 
 @pytest.mark.parametrize('command', ['flash-update','flash-hosted-update'])
-def test_cli_typed_unsafe_sets_the_dedicated_ack(command):
+def test_cli_typed_unsafe_sets_the_dedicated_ack(tmp_path, command):
     argv = [command,'package'] if command=='flash-update' else [command,'--image','test']
+    if command == 'flash-hosted-update':
+        # The real session helper must own only this test's scratch directory,
+        # never a default per-user image/session folder.
+        argv += ['--directory', str(tmp_path)]
     argv += ['--without-calibration','--confirm','FLASH UPDATE']
     target = 'flash_update' if command=='flash-update' else 'flash_hosted_update'
+    real_directory = dfu.hosted._directory
+    def fixture_directory(path):
+        assert Path(path).is_relative_to(tmp_path), 'user image folder entered'
+        return real_directory(path)
     with patch.object(dfu,'tool',return_value='offline'), patch.object(dfu,target,return_value={'status':'cancelled'}) as flash, \
-         patch.object(dfu.hosted,'download_image',return_value='package'), redirect_stdout(io.StringIO()):
+         patch.object(dfu.hosted,'download_image',return_value='package'), \
+         patch.object(dfu.hosted,'_directory',side_effect=fixture_directory) as session_folder, redirect_stdout(io.StringIO()):
         assert dfu.main(argv) == 0
+    assert session_folder.called == (command == 'flash-hosted-update')
     assert flash.call_args.kwargs['unsafe_without_calibration'] is True
     policy = flash.call_args.args[1] if command=='flash-update' else flash.call_args.kwargs['var_policy']
     assert policy == 'without-calibration'
