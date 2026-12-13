@@ -453,7 +453,10 @@ function Start-Process {
 function Stop-Process { param($Id); Record 'stop' @($Id) }
 $parameters = @{PayloadRoot=$Payload}
 if ($Case -like 'explicit-*') { $parameters['Distro'] = if ($Case -eq 'explicit-missing') { 'NotInstalled' } else { 'NVIDIA-Workbench' } }
-& $Bootstrap @parameters
+# Dot-source, as the launcher's `powershell.exe -File bootstrap.ps1` does: the bootstrap's top level must run in the
+# session scope, where read-only automatics such as $Error live. `& $Bootstrap` ran it in a child scope, which hid a
+# top-level `$error = ...` that real setup hit at "Connecting USB" ("Cannot overwrite variable Error ...").
+. $Bootstrap @parameters
 exit $LASTEXITCODE
 '@
     [IO.File]::WriteAllText($child, $childText)
@@ -485,6 +488,12 @@ exit $LASTEXITCODE
             $imports = @($events | Where-Object { $_.Kind -eq 'wsl' -and $_.Values -contains '--import' })
             $admin = @($events | Where-Object { $_.Kind -eq 'start' -and $_.Values[-1] -eq 'RunAs' })
             $usbInstallCase = $case -like 'usb-*' -and $case -notin @('usb-declined','usb-installed-stale-path','usb-installed-current-path')
+            if ($case -eq 'usb-declined') {
+                # A failed USB handoff must report itself. Real setup instead showed only PowerShell's
+                # "Cannot overwrite variable Error because it is read-only or constant." (top-level `$error = ...`).
+                $reported = $text + "`n" + ((@($events | Where-Object Kind -eq 'support') | ForEach-Object { [string]$_.Values[0] }) -join "`n")
+                if ($reported -notmatch 'USB handoff failed or administrator approval was declined' -or $reported -match 'Cannot overwrite variable') { throw ('USB handoff failure was masked: ' + $reported) }
+            }
             if ($admin.Count -and -not $usbInstallCase -and $case -notlike 'wsl-*') { throw 'distro setup requested UAC' }
             if ($usbInstallCase) {
                 $expectedAdmin = if ($case -in @('usb-install-refused','usb-winget-missing')) {0} else {1}

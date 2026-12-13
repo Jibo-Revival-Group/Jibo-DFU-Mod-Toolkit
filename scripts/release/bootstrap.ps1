@@ -26,9 +26,9 @@ function Invoke-ApprovedAdmin([string]$File, [string]$Arguments, [switch]$AllowR
     $p = Invoke-ToolkitElevated -File $File -Arguments $Arguments -TimeoutSeconds 900 -AllowWait
     if ($null -eq $p.ExitCode) { throw 'Windows setup did not report an exit code. Reopen the toolkit after checking Windows setup.' }
     if ($p.ExitCode -ne 0 -and -not ($AllowRestart -and $p.ExitCode -eq 3010)) {
-        $error = New-Object Exception "Setup exited with code $($p.ExitCode). Restart this app after any requested reboot."
-        $error.Data['ToolkitExitCode'] = $p.ExitCode
-        throw $error
+        $failure = New-Object Exception "Setup exited with code $($p.ExitCode). Restart this app after any requested reboot."
+        $failure.Data['ToolkitExitCode'] = $p.ExitCode
+        throw $failure
     }
     if ($AllowRestart) { return [int]$p.ExitCode }
 }
@@ -41,17 +41,17 @@ function Native([string[]]$Arguments, [double]$TimeoutSeconds = 0, [switch]$Watc
         if ($message -match '\bHCS_E_HYPERV_NOT_INSTALLED\b') {
             $message += ' WSL could not start its virtual machine. Check Virtual Machine Platform, firmware virtualization and Windows hypervisor configuration; this code alone does not identify which prerequisite is unavailable. Restart Windows after approved prerequisite changes, then reopen the toolkit. Removing an existing Linux is not a prerequisite fix.'
         }
-        $error = New-Object Exception $message
-        $error.Data['ToolkitExitCode'] = $result.ExitCode
-        $error.Data['ToolkitStartError'] = $result.StartError
+        $failure = New-Object Exception $message
+        $failure.Data['ToolkitExitCode'] = $result.ExitCode
+        $failure.Data['ToolkitStartError'] = $result.StartError
         if ($result.WslSetupRequired) {
-            $error.Data['ToolkitWslSetupRequired'] = $true
+            $failure.Data['ToolkitWslSetupRequired'] = $true
             $advice = ($result.Output -join ' ') -replace "`0", ''
             # A runtime explicitly requesting --update is not a fresh install.
-            $error.Data['ToolkitWslUpdateRequired'] = ($advice -match '(?i)\bwsl\.exe[ \t]+--update(?=$|[\s''",;:)]|\.(?:\s|$))' -and $advice -notmatch '(?i)\bwsl\.exe[ \t]+--install(?=$|[\s''",;:)]|\.(?:\s|$))')
+            $failure.Data['ToolkitWslUpdateRequired'] = ($advice -match '(?i)\bwsl\.exe[ \t]+--update(?=$|[\s''",;:)]|\.(?:\s|$))' -and $advice -notmatch '(?i)\bwsl\.exe[ \t]+--install(?=$|[\s''",;:)]|\.(?:\s|$))')
         }
-        if ($result.TimedOut) { $error.Data['ToolkitStall'] = $true }
-        throw $error
+        if ($result.TimedOut) { $failure.Data['ToolkitStall'] = $true }
+        throw $failure
     }
     # Data and diagnostics travel on separate pipes. Keep compatibility with
     # older injected capture adapters that expose only combined Output.
@@ -266,9 +266,9 @@ function Invoke-WslGui([string]$Name, [string]$User, [string]$Target, [string]$S
             if (-not $setupStopped -and (Test-ToolkitStall -ElapsedSeconds $readyTimer.Elapsed.TotalSeconds -LimitSeconds $ReadyTimeoutSeconds)) {
                 $message = "Windows toolkit window could not be verified within $ReadyTimeoutSeconds seconds."
                 Write-ToolkitLog 'stall' @{ step='Opening the toolkit'; error=$message }
-                $error = New-Object TimeoutException $message
-                $error.Data['ToolkitStall'] = $true
-                throw $error
+                $failure = New-Object TimeoutException $message
+                $failure.Data['ToolkitStall'] = $true
+                throw $failure
             }
         }
         # A helper can fail in the same polling interval as a normal GUI close.
@@ -579,16 +579,16 @@ try {
         $hex = '0x{0:X8}' -f ([int64]$status -band 4294967295L)
         if ($status -notin @(0, -1978335189)) {
             $hint = if ($status -in @(3010, 1641, -1978334967, -1978334966, -1978334965)) { 'Restart Windows as requested, then reopen the toolkit.' } elseif ($status -eq -1978335230) { "WinGet on this PC is too old for automatic setup. Install usbipd-win yourself: $script:ToolkitUsbipdManualInstall" } else { 'Check the usbipd-win installer and Windows administrator approval; no USB handoff was attempted.' }
-            $error = New-Object Exception "usbipd-win installer exited with code $status ($hex). $hint"
-            $error.Data['ToolkitExitCode'] = $status
-            throw $error
+            $failure = New-Object Exception "usbipd-win installer exited with code $status ($hex). $hint"
+            $failure.Data['ToolkitExitCode'] = $status
+            throw $failure
         }
         $usb = Resolve-UsbipdExecutable
         if (-not $usb) {
             $reason = if ($status -eq -1978335189) { 'WinGet found no applicable update, but no usable usbipd executable was found.' } else { 'The installer finished, but no usable usbipd executable was found.' }
-            $error = New-Object Exception "usbipd-win setup returned $status ($hex). $reason Check usbipd --version in a fresh PowerShell window and review the usbipd-win installer status, then reopen the toolkit. No USB handoff was attempted."
-            $error.Data['ToolkitExitCode'] = $status
-            throw $error
+            $failure = New-Object Exception "usbipd-win setup returned $status ($hex). $reason Check usbipd --version in a fresh PowerShell window and review the usbipd-win installer status, then reopen the toolkit. No USB handoff was attempted."
+            $failure.Data['ToolkitExitCode'] = $status
+            throw $failure
         }
         Write-ToolkitLog 'usbipd-ready' @{ exit_code=$status; installer_status=$hex; result='ok' }
     }
@@ -627,10 +627,10 @@ try {
             $usbResult = Invoke-ToolkitNative -File 'powershell.exe' -Arguments @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $usbScript, '-UsbOnly', '-Distro', $Distro, '-ConsoleHelper', $consoleHelper, '-UsbipdPath', $usb) -TimeoutSeconds 180 -AllowWait
         } finally { Set-ToolkitUserWait $false }
         if ($usbResult.ExitCode -ne 0) {
-            $error = New-Object Exception "USB handoff failed or administrator approval was declined. No GUI was started. $($usbResult.StartError) $($usbResult.Output -join ' ')"
-            $error.Data['ToolkitExitCode'] = $usbResult.ExitCode
-            if ($usbResult.TimedOut) { $error.Data['ToolkitStall'] = $true }
-            throw $error
+            $failure = New-Object Exception "USB handoff failed or administrator approval was declined. No GUI was started. $($usbResult.StartError) $($usbResult.Output -join ' ')"
+            $failure.Data['ToolkitExitCode'] = $usbResult.ExitCode
+            if ($usbResult.TimedOut) { $failure.Data['ToolkitStall'] = $true }
+            throw $failure
         }
         $permissions = Start-WslUsbAccess -Name $Distro -User $linuxUser -Uid $linuxUid -Gid $linuxGid -Helper "$target/wsl-usb-permissions.sh" -Session $session
         if ($permissions.WaitForExit(200)) { throw 'The WSL USB permission watcher failed to start.' }

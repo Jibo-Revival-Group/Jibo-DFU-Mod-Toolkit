@@ -183,7 +183,7 @@ function Receive-ToolkitDownload([string]$Uri, [string]$OutFile, [long]$Expected
                 $message = "Downloading Ubuntu stalled: no bytes arrived for $IdleSeconds seconds. Check your internet connection, then reopen the toolkit."
                 Write-ToolkitLog 'stall' @{ step=$script:ToolkitStep; bytes=$bytes; error=$message }
                 if (Show-ToolkitSupportDialog $message -AllowWait) { Write-ToolkitLog 'keep-waiting' @{step=$script:ToolkitStep}; $idle.Restart() }
-                else { $error = New-Object TimeoutException $message; $error.Data['ToolkitStall'] = $true; throw $error }
+                else { $failure = New-Object TimeoutException $message; $failure.Data['ToolkitStall'] = $true; throw $failure }
             }
             Start-Sleep -Milliseconds 100
         }
@@ -2062,9 +2062,9 @@ function Invoke-ToolkitElevated([string]$File, [string]$Arguments, [double]$Time
         $installerMessage = "usbipd-win installer did not finish within $installerWait seconds after Windows approval. If its installer window is open, finish it. Otherwise install usbipd-win yourself: $script:ToolkitUsbipdManualInstall"
         if (-not (Wait-ToolkitProcess $process -TimeoutSeconds $TimeoutSeconds -AllowWait:$AllowWait -UserWaitSeconds $installerWait -UserWaitMessage $installerMessage)) {
             $code = 124
-            $error = New-Object TimeoutException "$script:ToolkitStep stalled: administrator command did not finish. Check Windows prompts, then restart Windows and reopen."
-            $error.Data['ToolkitStall'] = $true
-            throw $error
+            $failure = New-Object TimeoutException "$script:ToolkitStep stalled: administrator command did not finish. Check Windows prompts, then restart Windows and reopen."
+            $failure.Data['ToolkitStall'] = $true
+            throw $failure
         }
         $code = $process.ExitCode
         return [pscustomobject]@{ExitCode=$code}
