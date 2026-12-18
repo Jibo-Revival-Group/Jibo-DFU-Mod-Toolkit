@@ -122,6 +122,7 @@ def main():
         "jibo_dfu.py": ROOT / "jibo_dfu.py",
         "jibo_dfu_bounded.py": ROOT / "jibo_dfu_bounded.py",
         "jibo_dfu_pipeline.py": ROOT / "jibo_dfu_pipeline.py",
+        "jibo_dfu_libusb.py": ROOT / "jibo_dfu_libusb.py",
         "jibo_images.py": ROOT / "jibo_images.py",
         "jibo_updates.py": ROOT / "jibo_updates.py",
         "jibo_hosted_updates.py": ROOT / "jibo_hosted_updates.py",

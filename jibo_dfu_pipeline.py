@@ -19,6 +19,8 @@ read-only jibo-dfu-queue-v1 alternate; only then are several writes queued.
 
 Transfers go straight to Linux usbfs. libusb's Linux backend refuses control
 transfers larger than 4 KiB, while usbfs accepts them when they are queued.
+Windows and macOS have no usbfs; --libusb-fallback runs the same session
+over libusb (jibo_dfu_libusb.py) and hands the transfer to dfu-util on failure.
 
 The command line accepts the subset of dfu-util options the toolkit uses for
 partition transfers and prints dfu-util's progress and completion lines.
@@ -546,7 +548,8 @@ class _Session:
         self.claimed = False
         self.queue_capable = False
 
-    def __enter__(self):
+    def _open(self):
+        """Return the opened device and its active configuration value."""
         bounded._verify_sysfs_device(self.port, self.sysfs_root)
         node = self.sysfs_root / self.port
         try:
@@ -555,7 +558,10 @@ class _Session:
         except (OSError, ValueError) as exc:
             raise DfuTransferError("Could not read USB port {} from sysfs: {}".format(
                 self.port, exc)) from exc
-        self.device = self.opener(self.usb_root / "{:03d}".format(bus) / "{:03d}".format(number))
+        return self.opener(self.usb_root / "{:03d}".format(bus) / "{:03d}".format(number)), config_value
+
+    def __enter__(self):
+        self.device, config_value = self._open()
         try:
             vendor, product, config = _active_configuration(self.device.descriptors(),
                                                             config_value)
@@ -634,7 +640,7 @@ def _prefix_sink(write, keep):
 
 
 def upload(port, alternate, destination, size, depth=DEFAULT_UPLOAD_DEPTH, progress=None,
-           transfer_size=None, prefix=None):
+           transfer_size=None, prefix=None, session_class=_Session):
     """Read one DFU alternative of known size into a new private file.
 
     With prefix, only that many leading bytes are saved. The alternative is
@@ -649,7 +655,7 @@ def upload(port, alternate, destination, size, depth=DEFAULT_UPLOAD_DEPTH, progr
     completed = False
     try:
         with os.fdopen(descriptor, "wb", buffering=PROGRESS_STEP) as stream:
-            with _Session(port, alternate) as session:
+            with session_class(port, alternate) as session:
                 if not session.attributes & _DFU_CAN_UPLOAD:
                     raise DfuTransferError("The DFU interface does not advertise upload support.")
                 block_size = session.block_size(transfer_size)
@@ -668,13 +674,14 @@ def upload(port, alternate, destination, size, depth=DEFAULT_UPLOAD_DEPTH, progr
             destination.unlink(missing_ok=True)
 
 
-def download(port, alternate, source, progress=None, transfer_size=None, depth=None):
+def download(port, alternate, source, progress=None, transfer_size=None, depth=None,
+             session_class=_Session):
     """Write one complete image to a DFU alternative."""
     with open(source, "rb") as stream:
         total_size = os.fstat(stream.fileno()).st_size
         if total_size <= 0:
             raise DfuTransferError("The image to write is empty.")
-        with _Session(port, alternate) as session:
+        with session_class(port, alternate) as session:
             if not session.attributes & _DFU_CAN_DNLOAD:
                 raise DfuTransferError("The DFU interface does not advertise download support.")
             block_size = session.block_size(transfer_size)
@@ -725,12 +732,18 @@ def main(argv=None):
                             QUEUE_MARKER, DEFAULT_WRITE_DEPTH))
     parser.add_argument("-t", "--transfer-size", type=int,
                         help="DFU block size; defaults to the loader's advertised size")
+    parser.add_argument("--libusb-fallback", metavar="DFU_UTIL",
+                        help="transfer through libusb (Windows, macOS); on any failure run this dfu-util")
     args = parser.parse_args(argv)
     if args.device.lower() != "0955:701a":
         parser.error("only the Jibo RAM loader (0955:701a) is supported")
     if args.upload and args.upload_size is None:
         parser.error("-U requires -Z with the alternative's exact size")
     signal.signal(signal.SIGTERM, _terminate)
+    session_class = _Session
+    if args.libusb_fallback:
+        import jibo_dfu_libusb as libusb
+        session_class = libusb.Session
     started = time.monotonic()
     try:
         if args.upload:
@@ -738,7 +751,8 @@ def main(argv=None):
                 args.alt, args.upload_size, args.depth), flush=True)
             count, transfer_size = upload(args.path, args.alt, args.upload, args.upload_size,
                                           args.depth, _ProgressPrinter("Upload", args.upload_size),
-                                          transfer_size=args.transfer_size, prefix=args.prefix)
+                                          transfer_size=args.transfer_size, prefix=args.prefix,
+                                          session_class=session_class)
             print("Upload done.\nReceived a total of {} bytes in {}-byte blocks".format(
                 count, transfer_size), flush=True)
         else:
@@ -747,14 +761,18 @@ def main(argv=None):
             count, transfer_size = download(args.path, args.alt, args.download,
                                             _ProgressPrinter("Download", total),
                                             transfer_size=args.transfer_size,
-                                            depth=args.write_depth)
+                                            depth=args.write_depth, session_class=session_class)
             print("Download done.\nSent a total of {} bytes in {}-byte blocks".format(
                 count, transfer_size), flush=True)
             print("state(2) = dfuIDLE, status(0) = No error condition is present\nDone!", flush=True)
     except KeyboardInterrupt:
         print("Transfer interrupted.", file=sys.stderr, flush=True)
         return 130
-    except (DfuTransferError, bounded.BoundedDfuError, OSError) as exc:
+    except Exception as exc:
+        if args.libusb_fallback:
+            return libusb.run_dfu_util(args.libusb_fallback, args, exc)
+        if not isinstance(exc, (DfuTransferError, bounded.BoundedDfuError, OSError)):
+            raise
         print("Error: {}".format(exc), file=sys.stderr, flush=True)
         return 1
     elapsed = time.monotonic() - started
@@ -764,4 +782,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Run the importable module, so jibo_dfu_libusb shares its classes and exceptions.
+    import jibo_dfu_pipeline
+    raise SystemExit(jibo_dfu_pipeline.main())

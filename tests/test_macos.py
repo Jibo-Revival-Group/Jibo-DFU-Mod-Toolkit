@@ -146,13 +146,14 @@ class MacUsbTests(unittest.TestCase):
             with self.assertRaises(bounded.BoundedDfuError):
                 bounded._parse_port("0-3.1")
 
-    def test_mac_transfer_falls_back_to_dfu_util_even_if_usbfs_directory_exists(self):
+    def test_mac_transfer_uses_libusb_helper_with_dfu_util_fallback_even_if_usbfs_directory_exists(self):
         with patch.object(toolkit.sys, "platform", "darwin"), \
                 patch.object(Path, "is_dir", return_value=True), \
                 patch.dict(os.environ, {"JIBO_DFU_TRANSFER": "pipelined"}):
             argv = toolkit._partition_transfer_argv("/native/dfu-util", "0-3", "var", "-U",
                                                    Path("/tmp/var.img"), 524288000)
-        self.assertEqual(argv[0], "/native/dfu-util")
+        self.assertEqual(argv[1:4], [str(toolkit.PIPELINE_HELPER), "--libusb-fallback",
+                                     "/native/dfu-util"])
         self.assertEqual(argv[-2:], ["-Z", "524288000"])
 
     def test_mac_resolves_native_dfu_util_and_honors_explicit_override(self):
