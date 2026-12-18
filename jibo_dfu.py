@@ -398,11 +398,13 @@ def _partition_transfer_argv(dfu_util, port, alternative, option, path, size=Non
     argv = ["-d", "0955:701a", "--path", port, "-a", alternative, option, str(path)]
     if option == "-U":
         argv += ["-Z", str(size)]
-    if mode == "pipelined" and PIPELINE_HELPER.is_file() and _usbfs_available():
+    libusb = not _usbfs_available() and sys.platform in ("win32", "darwin")
+    if mode == "pipelined" and PIPELINE_HELPER.is_file() and (_usbfs_available() or libusb):
         if option == "-U" and alternative_size is not None and alternative_size != size:
             argv[-1] = str(alternative_size)
             argv += ["--prefix", str(size)]
-        return [sys.executable, str(PIPELINE_HELPER)] + argv
+        # Windows/macOS queue through libusb; the helper itself falls back to dfu-util.
+        return [sys.executable, str(PIPELINE_HELPER)] + (["--libusb-fallback", dfu_util] if libusb else []) + argv
     return [dfu_util] + argv
 
 

@@ -73,7 +73,7 @@ class PackageTests(unittest.TestCase):
         expected = {
             "__main__.py", "loader.bin", "entry-patch.sha256", "README.md", "LICENSE", "NOTICE.md",
             "jibo_dfu.py",
-            "jibo_dfu_bounded.py", "jibo_dfu_pipeline.py", "jibo_images.py",
+            "jibo_dfu_bounded.py", "jibo_dfu_pipeline.py", "jibo_dfu_libusb.py", "jibo_images.py",
             "jibo_updates.py", "jibo_tui.py", "jibo_gui.py", "jibo_gui_core.py",
             "jibo_hosted_updates.py", "jibo_flash_policy.py", "jibo_flash_contract.py", "jibo_flash_schema.py",
             "jibo_calibration_client.py",
