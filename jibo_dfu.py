@@ -3218,6 +3218,7 @@ class FileTransaction:
                 if len(current) != before_stat["size_bytes"]:
                     raise DfuError("{} changed size between stat and read; no write was attempted."
                                    .format(edit["path"]))
+                edit["before_content"] = current
                 if "transform" in edit:
                     edit["content"] = edit["transform"](current)
                 if not isinstance(edit["content"], bytes) or not (0 < len(edit["content"]) <= FILE_LEVEL_MAX_BYTES):
@@ -3277,6 +3278,15 @@ class FileTransaction:
             record["backups"] = {name: {"image": item["image"], "sha256": item["sha256"],
                                         "manifest": item["manifest"], "status": item["status"]}
                                  for name, item in backups.items()}
+            if not self.backup:  # no var baseline: keep each file's original bytes as its rollback copy
+                record["rollback_files"] = []
+                for index, edit in enumerate(self.edits):
+                    original = directory / "rollback-{}.bin".format(index)
+                    original.write_bytes(edit["before_content"])
+                    original.chmod(0o600)
+                    _chown_to_invoking_user(original)
+                    record["rollback_files"].append({"partition": edit["partition"], "path": edit["path"],
+                                                     "original": original.name})
             _private_write(record_path, record)
 
             record.update(status="write started", changes=changes)
@@ -3401,7 +3411,7 @@ def set_mode_file_live(mode, partition="var", port=None, dfu_util=None,
 
 def configure_wifi_file_live(ssid, password=None, open_network=False, partition="var",
                              port=None, dfu_util=None, out=None, confirmation=None,
-                             guided=False):
+                             guided=False, backup=True):
     try:
         details = {}
         startup_edits = (_wifi_startup_file_edits(port, dfu_util)
@@ -3410,7 +3420,7 @@ def configure_wifi_file_live(ssid, password=None, open_network=False, partition=
             replacement, details["wifi_network_count"] = images.build_wifi_config(
                 current, ssid, password, open_network, compact=True)
             return replacement
-        transaction = FileTransaction((partition,), port, dfu_util, out, guided=guided)
+        transaction = FileTransaction((partition,), port, dfu_util, out, guided=guided, backup=backup)
         transaction.transform(partition, images.VAR_WIFI_PATH, save_network,
                               description="saved Wi-Fi network {!r}".format(ssid))
         if any(startup_edits):

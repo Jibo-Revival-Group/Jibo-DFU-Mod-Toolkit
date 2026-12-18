@@ -296,6 +296,11 @@ class FileDfuTests(unittest.TestCase):
             self.assertEqual(result["backups"], {})
             backup.assert_not_called()
             self.assertEqual(events, ["stat", "write", "ack", "post-stat"])
+            # the file's original bytes are the rollback copy instead of a 500 MiB var image
+            self.assertEqual((operation_dir / "rollback-0.bin").read_bytes(), b"old")
+            record = json.loads((operation_dir / "file-transaction.json").read_text())
+            self.assertEqual(record["rollback_files"], [{"partition": "var", "path": "/jibo/mode.json",
+                                                         "original": "rollback-0.bin"}])
 
     def test_transaction_rejects_permission_change_after_write(self):
         with tempfile.TemporaryDirectory() as temporary:
