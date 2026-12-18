@@ -4121,7 +4121,9 @@ def _settled_dfu_alternatives(dfu_util, port, deadline=None):
                 return names, output
         except DfuError as exc:
             names = []
-            last_error = str(exc)
+            # A retry cut short by the settle deadline must not hide the real error from an earlier try.
+            if not (last_error and "timed out" in str(exc)):
+                last_error = str(exc)
         time.sleep(min(0.25, max(0, stop - time.monotonic())))
     if not names:
         detail = last_error or _transfer_error_detail(output)

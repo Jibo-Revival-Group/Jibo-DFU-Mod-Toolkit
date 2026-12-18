@@ -52,6 +52,13 @@ class DfuSettleTests(unittest.TestCase):
         with self.assertRaisesRegex(d.DfuError, 'USB access.*not ready'):
             self.entry(lambda *args: ([], 'Cannot open DFU device: LIBUSB_ERROR_ACCESS'), timeout=1)
 
+    def test_deadline_timeout_keeps_the_real_listing_error(self):
+        errors = iter([d.DfuError('LIBUSB_ERROR_OTHER')])
+        def listing(*args):
+            raise next(errors, d.DfuError('dfu-util listing timed out after 0.094 seconds'))
+        with self.assertRaisesRegex(d.DfuError, 'Last listing: LIBUSB_ERROR_OTHER$'):
+            self.entry(listing, timeout=1)
+
     def test_listing_deadline_is_capped_by_settle_window(self):
         calls = []
         with self.assertRaises(d.DfuError):
