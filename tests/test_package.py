@@ -76,7 +76,7 @@ class PackageTests(unittest.TestCase):
             "jibo_dfu_bounded.py", "jibo_dfu_pipeline.py", "jibo_dfu_libusb.py", "jibo_images.py",
             "jibo_updates.py", "jibo_tui.py", "jibo_gui.py", "jibo_gui_core.py",
             "jibo_hosted_updates.py", "jibo_flash_policy.py", "jibo_flash_contract.py", "jibo_flash_schema.py",
-            "jibo_calibration_client.py",
+            "jibo_calibration_client.py", "jibo_j5b.py",
             "assets/flash-images/contract-v1.json", "assets/flash-images/trust.json",
             "assets/flash-images/flash-release-public.pem",
             "tools/shofel2_t124", "tools/intermezzo.bin", "tools/dfu_stage2.bin",

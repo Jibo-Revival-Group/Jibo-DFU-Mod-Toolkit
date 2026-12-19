@@ -1713,7 +1713,7 @@ def _restore_from_entry(api, readiness, entry):
 
 
 def _restore_from_other_folder(api, readiness):
-    source = text_input("Restore partitions", "Path to backup-set.json or its folder:",
+    source = text_input("Restore partitions", "Path to backup-set.json, its folder or a .j5b file:",
                         detail="Use this for a backup kept outside the backup folder, such as "
                                "one copied to another drive.")
     if source is None or not source.strip():
@@ -1831,7 +1831,7 @@ def _backup_detail_flow(api, readiness, entry, tag, identified):
         restore_reason = "This backup is not complete, so it cannot be restored."
     else:
         restore_reason = ""
-    deletable = entry.get("layout") == "named" and entry["status"] != "reading"
+    deletable = entry.get("layout") in ("named", "j5b") and entry["status"] != "reading"
     options = (
         MenuItem("restore", "Restore from this backup", not restore_reason,
                  restore_reason or "Choose the partitions to put back, then review before "
@@ -2135,13 +2135,14 @@ def _execute_action(api, key, readiness):
             return {"status": "cancelled", "message": "No backup was started."}
         return api.backup_partitions(selected, port=readiness.port)
     if key == "restore-partitions":
-        source = text_input("Restore partitions", "Path to backup-set.json or its folder:")
+        source = text_input("Restore partitions", "Path to backup-set.json, its folder or a .j5b file:")
         if source is None or not source.strip():
             return {"status": "cancelled", "message": "No restore was started."}
         manifest = Path(source.strip()).expanduser()
         if manifest.is_dir():
             manifest /= "backup-set.json"
-        backup_set = json.loads(manifest.read_text())
+        backup_set = (api.describe_backup_set(manifest) if manifest.suffix == ".j5b" else
+                      json.loads(manifest.read_text()))
         entries = backup_set.get("partitions", ())
         if not entries:
             raise RuntimeError("The selected backup set lists no partitions.")
