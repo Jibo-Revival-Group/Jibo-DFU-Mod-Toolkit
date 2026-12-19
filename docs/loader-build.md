@@ -49,6 +49,38 @@ print('Queued-transfer loader reproduced')
 PY
 ```
 
+## Block-mailbox candidate (GCC 15, never run on a robot)
+
+`--block-rpc-candidate` (needs `--dfu-queue-candidate`) applies `firmware/block-rpc.patch`, the
+changed-block mailbox described in [block-write.md](../firmware/block-write.md). The Buildroot 2015.11
+toolchain wasn't available, so this candidate was built with Ubuntu's `arm-linux-gnueabihf-gcc` 15.2
+and dtc 1.7.2 through a fake `--host` directory:
+
+- `usr/bin/arm-buildroot-linux-gnueabihf-*` link to the `arm-linux-gnueabihf-*` tools, except `gcc`,
+  a wrapper adding `-mfloat-abi=soft` (U-Boot's `cc-option -march=armv7-a` probe otherwise fails
+  against the hard-float default and falls back to the invalid `-march=armv5`);
+- `usr/bin/cc` and `usr/bin/gcc` wrap the host `gcc` with `-fcommon` and swap `lib/rsa/rsa-sign.c`
+  (mkimage signing, which doesn't build against OpenSSL 3 and isn't in the loader) for a stub;
+- `KCFLAGS="-std=gnu89 -fcommon"` in the environment.
+
+The same method rebuilding the unmodified queued-transfer loader gives 415,264 bytes padded
+(SHA-256 `36e9dc7fcbf2286e39869026c9841d8003d3c6e25c75faf4e31801716aabf10f`), not the pinned
+432,064-byte image: GCC 15 drops about 16 KiB of code GCC 4.9.3 kept (unreachable functions such as
+`cli_secure_boot_cmd`), and dtc 1.7.2 no longer emits the legacy `linux,phandle` properties (the
+device trees are otherwise identical). So the method compiles this tree, but its output is different
+code that has to be proven on a robot.
+
+The block-mailbox candidate is `assets/block-rpc-candidate/loader.bin`, 419,584 bytes padded
+(raw 419,573), SHA-256 `fba53088747b646bf344173fba61982ec7f25f96570e914a011c5f73acda50c0`, with its
+manifest and ShofEL entry payloads (`scripts/build_file_level_entry.py --loader
+assets/block-rpc-candidate/loader.bin --build-payloads`, arm-none-eabi-gcc 14: `intermezzo.bin`
+matches the pinned one, `dfu_stage2.bin` is 10,008 bytes, SHA-256
+`b06e961d738bdd7bec65806f0a08938513ddabe7a1b793c4cdbbfce27b449c88`; the same compiler gives a
+10,008-byte stage for the pinned loader too, against the pinned 9,992). `assets/loader.bin`,
+`assets/manifest.json`, `assets/entry-payloads` and `scripts/package.py`'s pin are unchanged. Promote
+the candidate (copy it over those and update the pins) only after the hardware checks in
+block-write.md, ideally rebuilt with the pinned GCC 4.9.3 toolchain first.
+
 The script enables the file RPC and eMMC-CID USB serial, then checks that the file RPC object was compiled. Its protocol and supported ext4 layouts are described in [the file-level protocol](../firmware/file-level-protocol.md).
 
 The ShofEL entry helper checks the loader's exact size and SHA-256 before transferring it. Build the matching helper with:

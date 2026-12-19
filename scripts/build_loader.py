@@ -26,9 +26,13 @@ def main():
                         help="include the experimental file-RPC mailbox and stable CID serial")
     parser.add_argument("--dfu-queue-candidate", action="store_true",
                         help="accept queued DFU requests and 32 KiB blocks (needs --file-level-candidate)")
+    parser.add_argument("--block-rpc-candidate", action="store_true",
+                        help="include the block mailbox, jibo-block-v1 (needs --dfu-queue-candidate)")
     args = parser.parse_args()
     if args.dfu_queue_candidate and not args.file_level_candidate:
         parser.error("--dfu-queue-candidate applies on top of --file-level-candidate")
+    if args.block_rpc_candidate and not args.dfu_queue_candidate:
+        parser.error("--block-rpc-candidate applies on top of --dfu-queue-candidate")
     if args.out.exists():
         parser.error("Build directory already exists")
     source, out, host = args.source.resolve(), args.out.resolve(), args.host.resolve()
@@ -65,6 +69,9 @@ def main():
     if args.dfu_queue_candidate:
         subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i",
                         str(ROOT / "firmware/dfu-queue.patch")], cwd=out, check=True)
+    if args.block_rpc_candidate:
+        subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i",
+                        str(ROOT / "firmware/block-rpc.patch")], cwd=out, check=True)
     shutil.copyfile(ROOT / "firmware/jibo_dfu_entry.h", out / "common/jibo_dfu_entry.h")
     env = os.environ.copy()
     env.update(PATH=str(host / "usr/bin") + os.pathsep + env["PATH"],
@@ -99,6 +106,8 @@ def main():
             raise RuntimeError("Candidate build omitted CONFIG_JIBO_DFU_FILE_RPC")
         if not (out / "fs/ext4/jibo_file_rpc.o").is_file():
             raise RuntimeError("Candidate build omitted the file-RPC object")
+    if args.block_rpc_candidate and not (out / "drivers/dfu/jibo_block_rpc.o").is_file():
+        raise RuntimeError("Candidate build omitted the block-RPC object")
     print("Built candidate:", out / "u-boot-dtb-tegra.bin")
 
 

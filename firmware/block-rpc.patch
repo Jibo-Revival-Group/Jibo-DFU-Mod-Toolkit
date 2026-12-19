@@ -1,0 +1,359 @@
+diff --git a/drivers/dfu/Makefile b/drivers/dfu/Makefile
+index 61f2b71..4c2ccf8 100644
+--- a/drivers/dfu/Makefile
++++ b/drivers/dfu/Makefile
+@@ -7,6 +7,7 @@
+ 
+ obj-$(CONFIG_USB_FUNCTION_DFU) += dfu.o
+ obj-$(CONFIG_DFU_MMC) += dfu_mmc.o
++obj-$(CONFIG_JIBO_DFU_BLOCK_RPC) += jibo_block_rpc.o
+ obj-$(CONFIG_DFU_NAND) += dfu_nand.o
+ obj-$(CONFIG_DFU_RAM) += dfu_ram.o
+ obj-$(CONFIG_DFU_SF) += dfu_sf.o
+diff --git a/drivers/dfu/dfu.c b/drivers/dfu/dfu.c
+index 0c98219..b2d6c1d 100644
+--- a/drivers/dfu/dfu.c
++++ b/drivers/dfu/dfu.c
+@@ -85,6 +85,13 @@ static int dfu_is_jibo_file_alt(struct dfu_entity *dfu, const char *suffix)
+ 
+ 	name_len = strlen(dfu->name);
+ 	suffix_len = strlen(suffix);
++#ifdef CONFIG_JIBO_DFU_BLOCK_RPC
++	/* Block mailbox alts restart the same way as file-RPC alts. */
++	if (name_len > strlen("jibo-block-") + suffix_len &&
++	    !strncmp(dfu->name, "jibo-block-", strlen("jibo-block-")) &&
++	    !strcmp(dfu->name + name_len - suffix_len, suffix))
++		return 1;
++#endif
+ 	return name_len > strlen("jibo-file-") + suffix_len &&
+ 		!strncmp(dfu->name, "jibo-file-", strlen("jibo-file-")) &&
+ 		!strcmp(dfu->name + name_len - suffix_len, suffix);
+diff --git a/drivers/dfu/dfu_mmc.c b/drivers/dfu/dfu_mmc.c
+index 603ca7e..4bdaf91 100644
+--- a/drivers/dfu/dfu_mmc.c
++++ b/drivers/dfu/dfu_mmc.c
+@@ -18,12 +18,25 @@
+ #ifdef CONFIG_JIBO_DFU_FILE_RPC
+ #include <jibo_file_rpc.h>
+ #endif
++#ifdef CONFIG_JIBO_DFU_BLOCK_RPC
++#ifndef CONFIG_JIBO_DFU_FILE_RPC
++#error "The block mailbox reuses the file-RPC mailbox plumbing"
++#endif
++#include <jibo_block_rpc.h>
++/* Block alts share the file-RPC plumbing; only the request runner differs. */
++#define JIBO_BLOCK_ALT(dfu) (!strncmp((dfu)->name, "jibo-block-", 11))
++#endif
+ 
+ static unsigned char *dfu_file_buf;
+ static long dfu_file_buf_len;
+ static long dfu_file_buf_filled;
+ #ifdef CONFIG_JIBO_DFU_FILE_RPC
++#ifdef CONFIG_JIBO_DFU_BLOCK_RPC
++static unsigned char jibo_file_response[JIBO_BLOCK_RPC_MAX_RESPONSE];
++static int jibo_file_response_block;
++#else
+ static unsigned char jibo_file_response[JIBO_FILE_RPC_MAX_RESPONSE];
++#endif
+ static unsigned int jibo_file_response_len;
+ static unsigned int jibo_file_response_dev;
+ static unsigned int jibo_file_response_partno;
+@@ -97,6 +110,10 @@ static int jibo_file_alt(struct dfu_entity *dfu, char *label, size_t label_size)
+ 	size_t length, label_len;
+ 	int kind;
+ 
++#ifdef CONFIG_JIBO_DFU_BLOCK_RPC
++	if (JIBO_BLOCK_ALT(dfu))
++		prefix = "jibo-block-";
++#endif
+ 	if (strncmp(name, prefix, strlen(prefix)))
+ 		return JIBO_FILE_ALT_NONE;
+ 	length = strlen(name);
+@@ -175,17 +192,31 @@ static int jibo_file_rpc_flush(struct dfu_entity *dfu)
+ 		dfu_file_buf_len = 0;
+ 		return -EPERM;
+ 	}
++#ifdef CONFIG_JIBO_DFU_BLOCK_RPC
++	if (JIBO_BLOCK_ALT(dfu)) {
++		if (request_len <= 0 || request_len > JIBO_BLOCK_RPC_MAX_REQUEST)
++			ret = -EINVAL;
++		else if (jibo_block_rpc_run(&mmc->block_dev, &part, dfu_file_buf,
++					    request_len, jibo_file_response,
++					    sizeof(jibo_file_response),
++					    &response_len))
++			ret = -EIO;
++	} else
++#endif
+ 	if (request_len <= 0 || request_len > JIBO_FILE_RPC_MAX_REQUEST)
+ 		ret = -EINVAL;
+ 	else if (jibo_file_rpc_run(&mmc->block_dev, &part, dfu_file_buf,
+ 				   request_len, jibo_file_response,
+ 				   sizeof(jibo_file_response), &response_len))
+ 		ret = -EIO;
+-	else if (response_len < 61 ||
+-		 response_len > sizeof(jibo_file_response))
++	if (!ret && (response_len < 61 ||
++		     response_len > sizeof(jibo_file_response)))
+ 		ret = -EIO;
+-	else {
++	if (!ret) {
+ 		jibo_file_response_len = response_len;
++#ifdef CONFIG_JIBO_DFU_BLOCK_RPC
++		jibo_file_response_block = JIBO_BLOCK_ALT(dfu);
++#endif
+ 		jibo_file_response_dev = dfu->data.mmc.dev;
+ 		jibo_file_response_partno = dfu->data.mmc.part;
+ 		jibo_file_response_start = part.start;
+@@ -210,6 +241,11 @@ static long jibo_file_response_size(struct dfu_entity *dfu)
+ 	    dfu->data.mmc.part != jibo_file_response_partno ||
+ 	    strcmp(label, jibo_file_response_label))
+ 		return -EPERM;
++#ifdef CONFIG_JIBO_DFU_BLOCK_RPC
++	/* A file response never answers a block upload, or the reverse. */
++	if (JIBO_BLOCK_ALT(dfu) != jibo_file_response_block)
++		return -EPERM;
++#endif
+ 	mmc = find_mmc_device(dfu->data.mmc.dev_num);
+ 	if (!mmc || mmc_init(mmc) ||
+ 	    jibo_file_partition(dfu, mmc, label, &part) ||
+@@ -239,7 +275,8 @@ static int mmc_block_op(enum dfu_op op, struct dfu_entity *dfu,
+ 	    (!strncmp(dfu->name, "emmc-", 5) ||
+ 	     !strcmp(dfu->name, "jibo-dfu-v1") ||
+ 	     !strcmp(dfu->name, "jibo-file-v1") ||
+-	     !strcmp(dfu->name, "jibo-dfu-queue-v1")))
++	     !strcmp(dfu->name, "jibo-dfu-queue-v1") ||
++	     !strcmp(dfu->name, "jibo-block-v1")))
+ 		return -EPERM;
+ 	/* skills-* writes are allowed only for generated, exact GPT slices. */
+ 	if (op == DFU_OP_WRITE && !strncmp(dfu->name, "skills-", 7) &&
+diff --git a/drivers/dfu/jibo_block_rpc.c b/drivers/dfu/jibo_block_rpc.c
+new file mode 100644
+index 0000000..b2aa26d
+--- /dev/null
++++ b/drivers/dfu/jibo_block_rpc.c
+@@ -0,0 +1,186 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Jibo block mailbox: read, hash, or compare-and-write 4 KiB blocks inside
++ * one GPT partition.  The caller (dfu_mmc.c) has already bound the request to
++ * a named, non-overlapping partition; every block index is checked against
++ * that partition here, and a write request is refused as a whole before the
++ * first eMMC write if any index or current-block hash is wrong.
++ */
++#include <common.h>
++#include <blk.h>
++#include <memalign.h>
++#include <part.h>
++#include <u-boot/sha256.h>
++#include <asm/unaligned.h>
++#include <jibo_block_rpc.h>
++
++#define JIBO_BLOCK 4096
++#define JIBO_BLOCK_SECTORS (JIBO_BLOCK / 512)
++#define JIBO_BLOCK_REQ_HEADER 29
++#define JIBO_BLOCK_RESP_HEADER 61
++#define JIBO_BLOCK_WRITE_ENTRY (4 + 32 + JIBO_BLOCK)
++#define JIBO_BLOCK_OP_READ 1
++#define JIBO_BLOCK_OP_WRITE 2
++#define JIBO_BLOCK_OP_HASH 3
++#define JIBO_BLOCK_STATUS_BAD_REQUEST 1
++#define JIBO_BLOCK_STATUS_RANGE 2
++#define JIBO_BLOCK_STATUS_STALE 5
++#define JIBO_BLOCK_STATUS_IO 7
++#define JIBO_BLOCK_STATUS_POISONED 8
++
++/* After a failed write the partition state is unknown; refuse further writes. */
++static int jibo_block_poisoned;
++
++static unsigned int jibo_block_reply(const u8 *nonce, u8 status,
++				     unsigned int body_len, u8 *response)
++{
++	static const u8 magic[8] = { 'J', 'I', 'B', 'O', 'B', 'R', '1', 0 };
++
++	if (status)
++		body_len = 0;
++	memcpy(response, magic, sizeof(magic));
++	memcpy(response + 8, nonce, 16);
++	response[24] = status;
++	put_unaligned_le32(body_len, response + 25);
++	sha256_csum_wd(response + JIBO_BLOCK_RESP_HEADER, body_len,
++		       response + 29, CHUNKSZ_SHA256);
++	return JIBO_BLOCK_RESP_HEADER + body_len;
++}
++
++static int jibo_block_io(struct blk_desc *dev, const disk_partition_t *part,
++			 u32 block, void *buf, int write)
++{
++	lbaint_t sector = part->start + (lbaint_t)block * JIBO_BLOCK_SECTORS;
++
++	if (write)
++		return blk_dwrite(dev, sector, JIBO_BLOCK_SECTORS, buf) ==
++			JIBO_BLOCK_SECTORS ? 0 : -1;
++	return blk_dread(dev, sector, JIBO_BLOCK_SECTORS, buf) ==
++		JIBO_BLOCK_SECTORS ? 0 : -1;
++}
++
++static u8 jibo_block_check(const u8 *request, unsigned int request_len,
++			   lbaint_t blocks)
++{
++	unsigned int op = request[8], count, i, j, entry, want;
++	u32 block, start;
++
++	count = get_unaligned_le32(request + 25);
++	if (op == JIBO_BLOCK_OP_HASH) {
++		if (!count || count > JIBO_BLOCK_RPC_MAX_HASHES ||
++		    request_len != JIBO_BLOCK_REQ_HEADER + 4)
++			return JIBO_BLOCK_STATUS_BAD_REQUEST;
++		start = get_unaligned_le32(request + JIBO_BLOCK_REQ_HEADER);
++		return start < blocks && count <= blocks - start ?
++			0 : JIBO_BLOCK_STATUS_RANGE;
++	}
++	if (op != JIBO_BLOCK_OP_READ && op != JIBO_BLOCK_OP_WRITE)
++		return JIBO_BLOCK_STATUS_BAD_REQUEST;
++	entry = op == JIBO_BLOCK_OP_READ ? 4 : JIBO_BLOCK_WRITE_ENTRY;
++	want = JIBO_BLOCK_REQ_HEADER + count * entry;
++	if (!count || count > JIBO_BLOCK_RPC_MAX_BLOCKS || request_len != want)
++		return JIBO_BLOCK_STATUS_BAD_REQUEST;
++	for (i = 0; i < count; ++i) {
++		block = get_unaligned_le32(request + JIBO_BLOCK_REQ_HEADER +
++					   i * entry);
++		if (block >= blocks)
++			return JIBO_BLOCK_STATUS_RANGE;
++		/* A repeated block would be checked against stale contents. */
++		for (j = 0; op == JIBO_BLOCK_OP_WRITE && j < i; ++j)
++			if (block == get_unaligned_le32(request +
++					JIBO_BLOCK_REQ_HEADER + j * entry))
++				return JIBO_BLOCK_STATUS_BAD_REQUEST;
++	}
++	return 0;
++}
++
++int jibo_block_rpc_run(struct blk_desc *dev, const disk_partition_t *part,
++		       const unsigned char *request, unsigned int request_len,
++		       unsigned char *response, unsigned int response_capacity,
++		       unsigned int *response_len)
++{
++	static const u8 magic[8] = { 'J', 'I', 'B', 'O', 'B', 'K', '1', 0 };
++	ALLOC_CACHE_ALIGN_BUFFER(u8, buf, JIBO_BLOCK);
++	u8 digest[32];
++	u8 *body = response + JIBO_BLOCK_RESP_HEADER;
++	const u8 *nonce = request + 9, *entry;
++	unsigned int op, count, i;
++	u32 block;
++	u8 status;
++
++	if (!dev || !part || !request || !response || !response_len ||
++	    request_len < JIBO_BLOCK_REQ_HEADER ||
++	    response_capacity < JIBO_BLOCK_RPC_MAX_RESPONSE ||
++	    memcmp(request, magic, sizeof(magic)) || part->blksz != 512)
++		return -1;
++	op = request[8];
++	count = get_unaligned_le32(request + 25);
++	status = jibo_block_check(request, request_len,
++				  part->size / JIBO_BLOCK_SECTORS);
++	if (status) {
++		*response_len = jibo_block_reply(nonce, status, 0, response);
++		return 0;
++	}
++
++	if (op == JIBO_BLOCK_OP_WRITE) {
++		if (jibo_block_poisoned) {
++			*response_len = jibo_block_reply(nonce,
++					JIBO_BLOCK_STATUS_POISONED, 0, response);
++			return 0;
++		}
++		/* Every precondition first: a stale block means nothing is written. */
++		for (i = 0; i < count; ++i) {
++			entry = request + JIBO_BLOCK_REQ_HEADER +
++				i * JIBO_BLOCK_WRITE_ENTRY;
++			if (jibo_block_io(dev, part, get_unaligned_le32(entry),
++					  buf, 0)) {
++				*response_len = jibo_block_reply(nonce,
++						JIBO_BLOCK_STATUS_IO, 0, response);
++				return 0;
++			}
++			sha256_csum_wd(buf, JIBO_BLOCK, digest, CHUNKSZ_SHA256);
++			if (memcmp(digest, entry + 4, 32)) {
++				*response_len = jibo_block_reply(nonce,
++						JIBO_BLOCK_STATUS_STALE, 0, response);
++				return 0;
++			}
++		}
++		for (i = 0; i < count; ++i) {
++			entry = request + JIBO_BLOCK_REQ_HEADER +
++				i * JIBO_BLOCK_WRITE_ENTRY;
++			block = get_unaligned_le32(entry);
++			/* Aligned copy: the request buffer offset is not DMA-safe. */
++			memcpy(buf, entry + 36, JIBO_BLOCK);
++			if (jibo_block_io(dev, part, block, buf, 1) ||
++			    jibo_block_io(dev, part, block, buf, 0)) {
++				jibo_block_poisoned = 1;
++				*response_len = jibo_block_reply(nonce,
++						JIBO_BLOCK_STATUS_IO, 0, response);
++				return 0;
++			}
++			sha256_csum_wd(buf, JIBO_BLOCK, body + i * 32,
++				       CHUNKSZ_SHA256);
++		}
++		*response_len = jibo_block_reply(nonce, 0, count * 32, response);
++		return 0;
++	}
++
++	for (i = 0; i < count; ++i) {
++		block = op == JIBO_BLOCK_OP_HASH ?
++			get_unaligned_le32(request + JIBO_BLOCK_REQ_HEADER) + i :
++			get_unaligned_le32(request + JIBO_BLOCK_REQ_HEADER + i * 4);
++		if (jibo_block_io(dev, part, block, buf, 0)) {
++			*response_len = jibo_block_reply(nonce,
++					JIBO_BLOCK_STATUS_IO, 0, response);
++			return 0;
++		}
++		if (op == JIBO_BLOCK_OP_READ)
++			memcpy(body + i * JIBO_BLOCK, buf, JIBO_BLOCK);
++		else
++			sha256_csum_wd(buf, JIBO_BLOCK, body + i * 32,
++				       CHUNKSZ_SHA256);
++	}
++	*response_len = jibo_block_reply(nonce, 0, count *
++			(op == JIBO_BLOCK_OP_READ ? JIBO_BLOCK : 32), response);
++	return 0;
++}
+diff --git a/include/configs/kein-baseboard.h b/include/configs/kein-baseboard.h
+index 76893bd..00bc741 100644
+--- a/include/configs/kein-baseboard.h
++++ b/include/configs/kein-baseboard.h
+@@ -100,6 +100,8 @@
+ #define CONFIG_JIBO_DFU_CID_SERIAL
+ /* Accept queued DFU requests and 32 KiB blocks (jibo-dfu-queue-v1). */
+ #define CONFIG_JIBO_DFU_QUEUE
++/* Block mailbox: jibo-block-v1, jibo-block-<partition>-in/-out. */
++#define CONFIG_JIBO_DFU_BLOCK_RPC
+ #undef CONFIG_BOOTCOUNT_LIMIT
+ #undef CONFIG_BOOTCOUNT_ENV
+ 
+diff --git a/include/jibo_block_rpc.h b/include/jibo_block_rpc.h
+new file mode 100644
+index 0000000..bb8c9e8
+--- /dev/null
++++ b/include/jibo_block_rpc.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __JIBO_BLOCK_RPC_H
++#define __JIBO_BLOCK_RPC_H
++
++#include <common.h>
++#include <blk.h>
++#include <part.h>
++
++/* Wire format: firmware/block-rpc.md in the Jibo DFU toolkit. */
++#define JIBO_BLOCK_RPC_MAX_BLOCKS 240
++#define JIBO_BLOCK_RPC_MAX_HASHES 2048
++#define JIBO_BLOCK_RPC_MAX_REQUEST (29 + JIBO_BLOCK_RPC_MAX_BLOCKS * (4 + 32 + 4096))
++#define JIBO_BLOCK_RPC_MAX_RESPONSE (61 + JIBO_BLOCK_RPC_MAX_BLOCKS * 4096)
++
++int jibo_block_rpc_run(struct blk_desc *dev, const disk_partition_t *part,
++		       const unsigned char *request, unsigned int request_len,
++		       unsigned char *response, unsigned int response_capacity,
++		       unsigned int *response_len);
++
++#endif

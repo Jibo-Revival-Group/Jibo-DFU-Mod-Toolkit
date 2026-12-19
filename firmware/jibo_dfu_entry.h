@@ -91,6 +91,14 @@ static void jibo_dfu_entry(void)
 	memcpy(alternatives + used, entry, n + 1);
 	used += n;
 #endif
+#ifdef CONFIG_JIBO_DFU_BLOCK_RPC
+	/* Read-only marker: jibo-block-<partition>-in/-out mailboxes exist. */
+	n = snprintf(entry, sizeof(entry), ";jibo-block-v1 raw 0 34");
+	if (n < 0 || n >= sizeof(entry) || used + n >= sizeof(alternatives))
+		goto failed;
+	memcpy(alternatives + used, entry, n + 1);
+	used += n;
+#endif
 	/* This old DFU stack has signed 32-bit lengths. Use <=1 GiB chunks. */
 	for (offset = 0, i = 0; offset < mmc->block_dev.lba; offset += count, ++i) {
 		count = mmc->block_dev.lba - offset;
@@ -123,6 +131,18 @@ static void jibo_dfu_entry(void)
 				goto failed;
 			memcpy(alternatives + used, entry, n + 1);
 			used += n;
+#ifdef CONFIG_JIBO_DFU_BLOCK_RPC
+			/* Same partitions and alt shape as the file RPC. */
+			n = snprintf(entry, sizeof(entry),
+				     ";jibo-block-%s-in ext4 0 %d;"
+				     "jibo-block-%s-out ext4 0 %d",
+				     info.name, i, info.name, i);
+			if (n < 0 || n >= sizeof(entry) ||
+			    used + n >= sizeof(alternatives))
+				goto failed;
+			memcpy(alternatives + used, entry, n + 1);
+			used += n;
+#endif
 		}
 #endif
 		/* Large skills partitions need bounded raw slices. */
