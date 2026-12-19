@@ -52,6 +52,15 @@ and checks their readback. Another robot's backup is refused, even when the
 four-word names match. A source set is locked throughout review and restore so
 another toolkit window cannot delete it meanwhile.
 
+### Jibo 5x1 Backups (.j5b)
+
+BEep saves its backups as one `.j5b` file per backup in `Jibo-Backups/<robot>/`
+([format](j5b.md)). They are listed, checked, restored and deleted here like
+partition sets; a `.j5b` path can also be typed where a manifest is asked for.
+Restore checks the robot tag and GPT extents the same way, then unpacks each
+selected partition, checks its SHA-256 and only then writes it. Older backup
+sets keep working as before and are never converted.
+
 ## Saved backups
 
 This list works without a connected robot. It shows robot name (or short tag),

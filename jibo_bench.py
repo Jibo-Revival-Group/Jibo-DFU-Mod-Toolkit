@@ -484,10 +484,11 @@ def install_image(device, image, log=print, label="services"):
 def replace_folders(device, size, packages, work, reference=None, log=print):
     """Replace folders on the skills partition with the packages' content, keeping everything else.
     packages: {folder under SKILLS_ROOT: package path}. reference: this robot's own skills backup
-    image, read instead of Jibo. Writes only changed blocks: new data first, metadata last."""
+    (an image path, or anything with read(offset, length) such as a .j5b partition), read instead of
+    Jibo. Writes only changed blocks: new data first, metadata last."""
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    source = FileSource(reference) if reference else device
+    source = reference if hasattr(reference, "read") else FileSource(reference) if reference else device
     fs = Ext4(source.read, size, work / "skills-sparse.img")
     fs.editable()
     before = fs.allocated()  # also reads every group's bitmaps, which debugfs loads

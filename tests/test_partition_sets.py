@@ -134,6 +134,70 @@ class PartitionSetTests(unittest.TestCase):
                                          root / "operation", True)
             write.assert_not_called()
 
+    def _j5b(self, root, robot_root=None):
+        """A .j5b of rootfsA (with empty blocks) and services, as BEep saves it."""
+        import jibo_j5b
+        data = {"rootfsA": b"A" * 4096 + bytes(8192) + b"a" * 100, "services": b"S" * 1000}
+        layout = {name: {"first_lba": i * 100, "last_lba": i * 100 + len(blob) // 512,
+                         "size_bytes": len(blob), "transfer": "partition"}
+                  for i, (name, blob) in enumerate(data.items(), 1)}
+        path = (robot_root or root) / "Some-Robot" / "2026-12-19_10-00-00Z.j5b"
+        writer = jibo_j5b.Writer(path, {"device_tag": TAG, "created_utc": "2026-12-19T10:00:00Z",
+                                        "layout": [dict(extent, name=name) for name, extent in layout.items()]})
+        for name, blob in data.items():
+            writer.begin(name, len(blob))("data", 0, blob)
+            writer.end()
+        return writer.finish(robot_name="Some-Robot-Name"), layout, data
+
+    def test_restore_from_a_j5b_unpacks_checks_and_writes_the_exact_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path, layout, data = self._j5b(root)
+            written = []
+            def write(argv, **kwargs):
+                written.append(Path(argv[argv.index("-D") + 1]).read_bytes())
+            with patch.object(j, "available_backup_partitions", return_value=("1-1", TAG, layout)), \
+                    patch.object(j, "run_with_progress", side_effect=write), \
+                    patch.object(j, "_upload_partition",
+                                 return_value=hashlib.sha256(data["rootfsA"]).hexdigest()):
+                result = j.restore_partitions(path, ("rootfsA",), "1-1", "dfu-util", root / "operation", True)
+            self.assertEqual(result["status"], "verified")
+            self.assertEqual(written, [data["rootfsA"]])
+            self.assertFalse(list((root / "operation").rglob("*.img")))  # the unpacked copy is removed
+            # a different robot, or a damaged file, is refused before anything is written
+            with patch.object(j, "available_backup_partitions", return_value=("1-1", "serial-sha256:" + "b" * 64, layout)), \
+                    patch.object(j, "run_with_progress") as never:
+                with self.assertRaisesRegex(j.DfuError, "different robot"):
+                    j.restore_partitions(path, ("rootfsA",), "1-1", "dfu-util", root / "op2", True)
+            raw = bytearray(path.read_bytes())
+            raw[raw.index(b"a" * 100) + 5] ^= 1
+            path.write_bytes(bytes(raw))
+            with patch.object(j, "available_backup_partitions", return_value=("1-1", TAG, layout)), \
+                    patch.object(j, "run_with_progress") as never:
+                with self.assertRaisesRegex(j.DfuError, "rootfsA partition doesn't match its SHA-256. Nothing was written"):
+                    j.restore_partitions(path, ("rootfsA",), "1-1", "dfu-util", root / "op3", True)
+            never.assert_not_called()
+            self.assertFalse(j.check_backup_set_files(path)["all_match"])
+
+    def test_j5b_backups_are_listed_checked_and_deletable_next_to_backup_sets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path, _, _ = self._j5b(root, root)
+            manifest, _, _ = self._backup_set(root)
+            with patch.object(j, "BACKUP_ROOT", root):
+                entries = j.saved_backups()
+                entry = next(e for e in entries if e["layout"] == "j5b")
+                self.assertEqual((entry["device_tag"], entry["state"], entry["restorable"], entry["robot_label"]),
+                                 (TAG, "complete", True, "Some-Robot-Name"))
+                self.assertEqual([p["name"] for p in entry["partitions"]], ["rootfsA", "services"])
+                self.assertTrue(entry["every_partition"])
+                self.assertLess(entry["stored_bytes"], entry["total_bytes"] + 4096)
+                self.assertEqual(j.describe_backup_set(path)["manifest"], str(path))
+                self.assertTrue(j.check_backup_set_files(path)["all_match"])
+                self.assertEqual(j.delete_backup_set(path)["status"], "deleted")
+                self.assertFalse(path.exists())
+                self.assertTrue(manifest.exists())  # the older backup set beside it is untouched
+
     def _flash(self, root, data, confirm=True, backup_status="backup complete"):
         image = root / "custom.img"
         image.write_bytes(data)

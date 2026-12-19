@@ -130,6 +130,7 @@ def main():
         "jibo_calibration_client.py": ROOT / "jibo_calibration_client.py",
         "jibo_flash_contract.py": ROOT / "jibo_flash_contract.py",
         "jibo_flash_schema.py": ROOT / "jibo_flash_schema.py",
+        "jibo_j5b.py": ROOT / "jibo_j5b.py",
         "jibo_tui.py": ROOT / "jibo_tui.py",
         "jibo_gui.py": ROOT / "jibo_gui.py",
         "jibo_gui_core.py": ROOT / "jibo_gui_core.py",

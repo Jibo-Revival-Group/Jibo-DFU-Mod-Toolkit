@@ -25,6 +25,7 @@ import tempfile
 import time
 
 import jibo_dfu_bounded as bounded
+import jibo_j5b as j5b
 import jibo_images as images
 import jibo_updates as updates
 import jibo_flash_policy as flash_policy
@@ -1201,6 +1202,8 @@ def describe_backup_set(manifest, layout=None, _names=None):
     hashes are checked again by restore_partitions before anything is written.
     """
     manifest = Path(manifest)
+    if manifest.suffix == J5B_SUFFIX:
+        return describe_j5b(manifest)
     names = {} if _names is None else _names
     entry = {"manifest": str(manifest), "folder": str(manifest.parent), "layout": layout,
              "device_tag": None, "robot_name": None, "robot_tag": "unknown-robot",
@@ -1261,12 +1264,64 @@ def describe_backup_set(manifest, layout=None, _names=None):
     return entry
 
 
+J5B_SUFFIX = ".j5b"
+
+
+def _open_j5b(path):
+    try:
+        return j5b.Reader(path)
+    except j5b.J5bError as exc:
+        raise DfuError(str(exc)) from exc
+
+
+def _j5b_set(reader):
+    """A .j5b as the fields a backup-set.json has: the saved partitions with their GPT extents."""
+    meta, index = reader.metadata, reader.index
+    extents = {item.get("name"): item for item in meta.get("layout") or () if isinstance(item, dict)}
+    return {"kind": "jibo-partition-backup-set", "status": "complete" if index["partitions"] else "incomplete",
+            "device_tag": meta.get("device_tag"), "created_utc": meta.get("created_utc"),
+            "robot_name": index.get("robot_name"),
+            "every_partition": bool(extents) and set(extents) <= set(reader.partitions),
+            "partitions": [dict({key: extents.get(item["name"], {}).get(key) for key in ("first_lba", "last_lba")},
+                                name=item["name"], size_bytes=item["size"], sha256=item["sha256"])
+                           for item in index["partitions"]]}
+
+
+def describe_j5b(path):
+    """describe_backup_set for one .j5b file (Jibo 5x1 Backup, docs/j5b.md); reads only its header and index."""
+    path = Path(path)
+    entry = {"manifest": str(path), "folder": str(path.parent), "layout": "j5b", "device_tag": None,
+             "robot_name": None, "robot_tag": "unknown-robot", "robot_label": "unknown-robot", "created_utc": None,
+             "partitions": [], "total_bytes": 0, "every_partition": False, "status": None,
+             "state": "unreadable", "restorable": False}
+    try:
+        if path.is_symlink() or not path.is_file():
+            return entry
+        record = _j5b_set(j5b.Reader(path))
+        entry["stored_bytes"] = path.stat().st_size
+    except (j5b.J5bError, OSError, KeyError, TypeError, AttributeError):
+        return entry
+    tag = record["device_tag"] if isinstance(record["device_tag"], str) else None
+    name = _valid_robot_name(record["robot_name"])
+    partitions = [{"name": item["name"], "size_bytes": item["size_bytes"], "image": str(path), "present": True,
+                   "backup_status": "saved"} for item in record["partitions"]]
+    entry.update(device_tag=tag, robot_tag=short_robot_tag(tag), robot_name=name,
+                 robot_label=name or short_robot_tag(tag), status=record["status"],
+                 created_utc=record["created_utc"] if isinstance(record["created_utc"], str) else None,
+                 partitions=partitions, total_bytes=sum(item["size_bytes"] for item in partitions),
+                 every_partition=record["every_partition"], state=record["status"],
+                 restorable=record["status"] == "complete")
+    return entry
+
+
 def saved_backups():
     """Backup sets and older standalone rollback images, newest first; local only."""
     if not BACKUP_ROOT.is_dir() or BACKUP_ROOT.is_symlink():
         return []
     names = {}
     entries = [describe_backup_set(path, layout, names) for path, layout in _backup_set_manifests()]
+    entries += [describe_j5b(path) for path in sorted(BACKUP_ROOT.glob("*/*" + J5B_SUFFIX))
+                if not path.is_symlink() and not path.parent.is_symlink() and not path.parent.name.startswith(".")]
     # Original rollback images remain in place and are never deletable here.
     # They have no saved GPT extents, so never manufacture a restorable set.
     for pattern in ("var-backup-*/backup-manifest.json", "partition-backup-*/backup-manifest.json"):
@@ -1314,7 +1369,7 @@ def _backup_set_path(backup_set):
     if manifest.is_dir() and not manifest.is_symlink():
         manifest /= BACKUP_SET_MANIFEST
     if manifest.is_symlink() or not manifest.is_file():
-        raise DfuError("Select a backup-set.json manifest created by this toolkit.")
+        raise DfuError("Select a backup-set.json manifest or a .j5b backup created by this toolkit.")
     return manifest
 
 
@@ -1324,6 +1379,14 @@ def check_backup_set_files(backup_set):
     Local files only: nothing is read from or written to the robot.
     """
     manifest = _backup_set_path(backup_set)
+    if manifest.suffix == J5B_SUFFIX:
+        reader = _open_j5b(manifest)
+        results = []
+        for index, name in enumerate(reader.partitions, 1):
+            print("Checking {} ({} of {})".format(name, index, len(reader.partitions)), flush=True)
+            results.append({"name": name, "status": "match" if reader.verify(name) else "mismatch"})
+        return {"status": "checked", "manifest": str(manifest), "partitions": results,
+                "all_match": bool(results) and all(item["status"] == "match" for item in results)}
     try:
         record = json.loads(manifest.read_text())
     except (OSError, ValueError) as exc:
@@ -1431,6 +1494,14 @@ def delete_backup_set(backup_set):
     manifest = _backup_set_path(backup_set)
     root = BACKUP_ROOT.resolve()
     folder = manifest.parent
+    if manifest.suffix == J5B_SUFFIX:  # one file in Jibo-Backups/<robot>/
+        if BACKUP_ROOT.is_symlink() or folder.is_symlink() or folder.resolve().parent != root:
+            raise DfuError("Only backups saved in the backup folder can be deleted here. Nothing was deleted.")
+        entry = describe_j5b(manifest)
+        with _backup_set_lock(manifest, exclusive=True):
+            manifest.unlink()
+        return {"status": "deleted", "folder": str(folder), "robot_label": entry["robot_label"],
+                "created_utc": entry["created_utc"]}
     if BACKUP_ROOT.is_symlink() or folder.is_symlink() or folder.parent.is_symlink() or \
             folder.resolve().parent.parent != root:
         raise DfuError("Only backups made by the Backups menu can be deleted here. "
@@ -1486,15 +1557,16 @@ def restore_partitions(backup_set, partitions=None, port=None, dfu_util=None,
     if manifest.is_dir():
         manifest /= "backup-set.json"
     if manifest.is_symlink() or not manifest.is_file():
-        raise DfuError("Select a backup-set.json manifest created by this toolkit.")
+        raise DfuError("Select a backup-set.json manifest or a .j5b backup created by this toolkit.")
     # Hold the exact source even when it lives outside the default backup root.
     with _backup_set_lock(manifest):
         return _restore_partitions(manifest, partitions, port, dfu_util, out, confirmation)
 
 
 def _restore_partitions(manifest, partitions, port, dfu_util, out, confirmation):
+    packed = _open_j5b(manifest) if manifest.suffix == J5B_SUFFIX else None
     try:
-        source = json.loads(manifest.read_text())
+        source = _j5b_set(packed) if packed else json.loads(manifest.read_text())
     except (OSError, ValueError) as exc:
         raise DfuError("Could not read the selected backup-set manifest.") from exc
     if source.get("kind") != "jibo-partition-backup-set" or source.get("status") != "complete":
@@ -1516,6 +1588,8 @@ def _restore_partitions(manifest, partitions, port, dfu_util, out, confirmation)
         extent = available[name]
         if any(entry.get(key) != extent[key] for key in ("first_lba", "last_lba", "size_bytes")):
             raise DfuError("The live GPT extent for {} differs from the backup set.".format(name))
+        if packed:
+            continue  # its SHA-256 is checked as it is unpacked, before anything is written
         image = Path(entry.get("image", ""))
         if image.is_symlink() or not image.is_file() or image.stat().st_size != extent["size_bytes"]:
             raise DfuError("The saved {} image is missing or has the wrong size.".format(name))
@@ -1561,6 +1635,17 @@ def _restore_partitions(manifest, partitions, port, dfu_util, out, confirmation)
               "selected": list(selected), "writes": [], "status": "ready"}
     _private_write(record_path, record)
     try:
+        for name in selected if packed else ():
+            # shortcut: unpacks whole partitions before writing (empty blocks are holes where the disk allows);
+            # stream them into the write if disk space becomes a problem.
+            print("Unpacking {} from the backup".format(name), flush=True)
+            by_name[name]["image"] = str(directory / (name + ".img"))
+            try:
+                packed.expand(name, by_name[name]["image"])
+            except j5b.J5bError as exc:
+                raise DfuError(str(exc) + " Nothing was written.") from exc
+            if name == "var":
+                _ext4_uuid_from_image(by_name[name]["image"])
         images = {name: (by_name[name]["image"], by_name[name]["size_bytes"], by_name[name]["sha256"])
                   for name in selected}
         _write_and_verify(images, available, port, dfu_util, directory, record_path, record, "Restoring ")
@@ -1571,6 +1656,9 @@ def _restore_partitions(manifest, partitions, port, dfu_util, out, confirmation)
             record.update(status="failed", error=str(exc))
             _private_write(record_path, record)
         raise
+    finally:
+        for name in selected if packed else ():
+            Path(directory / (name + ".img")).unlink(missing_ok=True)
 
 
 def _write_and_verify(images, available, port, dfu_util, directory, record_path, record, label):

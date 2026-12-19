@@ -26,7 +26,7 @@ SOURCES = ("jibo_dfu.py", "jibo_dfu_bounded.py", "jibo_dfu_pipeline.py", "jibo_d
            "assets/boot-network-status/boot-network-status.sh",
            "assets/boot-network-status/ota-safe-overlay.js",
            "jibo_hosted_updates.py", "jibo_flash_policy.py", "jibo_flash_contract.py", "jibo_flash_schema.py",
-           "jibo_calibration_client.py",
+           "jibo_calibration_client.py", "jibo_j5b.py",
            "assets/flash-images/contract-v1.json", "assets/flash-images/trust.json",
            "assets/flash-images/flash-release-public.pem",
            "assets/boot-network-status/manifest.json",
