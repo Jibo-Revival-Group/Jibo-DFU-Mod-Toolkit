@@ -1,13 +1,13 @@
-# Changed-block var writes: what the RAM loader would need
+# Changed-block var writes: the loader's block mailbox
 
 `jibo_blocks.write_changed_blocks` writes only the 4 KiB blocks an edit changed
 (about 22 blocks, 88 KiB, for int-developer plus the boot-screen status) after
 checking the live blocks, the ext4 superblock and the touched groups'
-descriptors and bitmaps against the reference image, and reads every written
-block back. It needs a device with `read(offset, length)` and
+descriptors and bitmaps against the reference image, and checks every written
+block afterwards. It needs a device with `read(offset, length)` and
 `write(offset, data)` at arbitrary block offsets inside var.
 
-## Why the current loader can't be that device
+## Why the pinned loader can't be that device
 
 - `var` is a U-Boot `part` alternative. DFU 1.1 has no seek: U-Boot's
   `dfu_write`/`dfu_read` start at offset 0 on the first block and advance
@@ -24,36 +24,63 @@ block back. It needs a device with `read(offset, length)` and
   single-block files of up to 4 KiB. It covers mode.json and the Wi-Fi file
   (BEep's Wi-Fi step uses it), but not the boot-screen status, which adds files.
 
-So the fast path keeps one whole-var write with a whole-var readback, and
-changed-block writes run in slow mode (`ShofelEmmc`, ShofEL's emmc_server
-payload, raw sectors while Jibo is in RCM).
+So with the pinned loader the fast path keeps one whole-var write with a
+whole-var readback, and changed-block writes run in slow mode (`ShofelEmmc`,
+ShofEL's emmc_server payload, raw sectors while Jibo is in RCM).
 
-## The loader change
+## The block mailbox (`firmware/block-rpc.patch`, candidate only)
 
-A block mailbox next to the file RPC, built the same way:
+`scripts/build_loader.py ... --dfu-queue-candidate --block-rpc-candidate`
+applies it on top of the file-RPC and queued-transfer patches. It reuses the
+file RPC's mailbox plumbing (request buffering, state reset on a fresh request
+or an aborted upload, partition binding with the GPT bounds and overlap
+checks, response upload) and adds `drivers/dfu/jibo_block_rpc.c`.
 
-- Alternatives `jibo-block-var-in` (download) and `jibo-block-var-out`
-  (upload), plus a read-only marker alternative `jibo-block-v1` so the host
-  only uses it when present.
-- Request: magic `JIBOBK1\0`, op (1 read, 2 compare-and-write), 16-byte
-  nonce, count N (at most 240, so one request fits the 1 MiB DFU buffer),
-  then N entries of `u32 block` (4 KiB units inside var), and for writes the
-  SHA-256 the block must have now and its 4096 new bytes.
-- Write: reject the whole request before touching eMMC if any index is
-  outside var or any current block's SHA-256 differs (status 5, nothing
-  written); else write each block with `blk_dwrite` at `var.start + block*8`,
-  read each back, and answer status 0 with the read-back SHA-256 per block.
-  Reads answer the blocks' bytes (at most 240 blocks per response).
-- Reset the mailbox state on a fresh request, like the file RPC does.
+- Alternatives: the read-only marker `jibo-block-v1`, and one pair for each
+  partition the file RPC serves (var, services, skills, rootfsA, rootfsB, when
+  in the GPT): `jibo-block-<partition>-in` (download a request) and
+  `jibo-block-<partition>-out` (upload its response). The partition is the
+  alternative, not a request field, so a request can't name another one; the
+  raw `emmc-NNN` alternatives get no mailbox.
+- Request (little-endian, 29-byte header): magic `JIBOBK1\0`, op (u8), 16-byte
+  nonce, count (u32), then
+  - op 1 read: `count` × u32 block, 1–240 blocks;
+  - op 2 compare-and-write: `count` × (u32 block, the SHA-256 the block has
+    now, its 4096 new bytes), 1–240 blocks, no block twice;
+  - op 3 hash range: u32 first block, `count` 1–2048.
+  Blocks are 4 KiB units from the partition start and must lie wholly inside
+  it (a trailing partial block is unreachable). 240 blocks keep a request under
+  the 1 MiB DFU buffer; 2048 hashes read 8 MiB per request, a guess at what
+  fits the host's DFU status timeout that a robot has to confirm.
+- Response (61-byte header, like the file RPC's): magic `JIBOBR1\0`, the
+  request nonce, status (u8), body length (u32), SHA-256 of the body, body.
+  Read bodies are the blocks, write bodies the SHA-256 of each block read back
+  after writing, hash bodies one SHA-256 per block. Status 1 bad request,
+  2 block outside the partition, 5 a current block's SHA-256 differs, 7 eMMC
+  I/O error, 8 an earlier write failed (writes refused until the loader is
+  reloaded; reads still work). A non-zero status has an empty body. A request
+  without the magic or under 29 bytes gets no response (a DFU error).
+- A write checks every index and every current block's SHA-256 before its
+  first `blk_dwrite`; any failure means nothing was written. Then each block
+  is copied to a DMA-aligned buffer, written at `part.start + block * 8`, read
+  back and hashed. A write or read-back I/O error poisons further writes.
 
-Host side, a small `BlockRpc` device with `read`/`write` over those two
-alternatives plugs into `write_changed_blocks` unchanged; BEep would use it
-when the loader lists `jibo-block-v1` and keep the whole-var write otherwise.
+Host side, `jibo_block_rpc.BlockRpc(transport, partition)` is the device:
+`read`, `hashes(offset, count)`, and `write`, which only writes blocks it has
+read or hashed, sends those hashes as the precondition and checks the
+read-back hashes. `write_changed_blocks` compares by hash when the device has
+`hashes`, and `jibo_blocks.write_var_edit` uses the mailbox when
+`jibo_block_rpc.available(listing)` sees `jibo-block-v1`, else the whole-var
+write. `tests/test_block_rpc.py` compiles `jibo_block_rpc.c` out of this patch
+for the host and checks that it answers every test vector byte for byte like
+the Python fake loader.
 
-Building it: patch the loader source (`vendor/jibo-ram-dfu-v1-source.tar.gz`,
-`firmware/*.patch`), rebuild with the pinned Buildroot 2015.11 toolchain
-(`docs/loader-build.md`), refresh `assets/manifest.json` and the ShofEL entry
-payloads for the new loader hash (`scripts/build_file_level_entry.py`). BEep's
-`build/shofel.py` pins the host to whatever `assets/loader.bin` hashes to. It
-needs a hardware test (reads, rejected stale writes, writes, readback, then a
-normal boot) before any release; none of this has been built or run yet.
+## What only a robot can prove
+
+The candidate (`assets/block-rpc-candidate/`) was built with GCC 15, not the
+pinned GCC 4.9.3 (`docs/loader-build.md`), and has never run. `assets/loader.bin`
+and its pins are unchanged. Before any release it needs: ShofEL entry and DFU
+enumeration with the new alternatives; reads and hash ranges matching a
+backup; a stale write refused with the partition unchanged; a write with
+matching readback; how long 240-block writes and 2048-block hash ranges take
+against the host's timeouts; and a normal boot afterwards.

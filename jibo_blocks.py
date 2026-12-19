@@ -6,10 +6,13 @@ ext4 superblock and the group descriptors and bitmaps of the groups it touches, 
 they match the reference image byte for byte; it keeps the original blocks as a rollback copy; and it
 reads every written block back.
 
-The RAM DFU loader can't do partial writes (its var alternative always writes from offset 0, see
-firmware/block-write.md), so this runs on ``ShofelEmmc``: raw eMMC sectors through ShofEL's
-emmc_server payload while Jibo is in RCM. That is slow mode: about 1 MB/s for reads (estimate from
-the payload's own notes), but a changed-block write is only a few dozen KiB.
+The RAM DFU loader's var alternative always writes from offset 0. A loader built with
+firmware/block-rpc.patch lists ``jibo-block-v1`` and serves ``jibo_block_rpc.BlockRpc``: the fast
+path, which compares SHA-256 hashes instead of reading blocks and writes with compare-and-write
+(``write_var_edit`` picks it, or today's whole-var write without the marker). Otherwise this runs on
+``ShofelEmmc``: raw eMMC sectors through ShofEL's emmc_server payload while Jibo is in RCM. That is
+slow mode: about 1 MB/s for reads (estimate from the payload's own notes), but a changed-block write
+is only a few dozen KiB.
 """
 import hashlib
 import json
@@ -17,6 +20,8 @@ import re
 import struct
 import time
 from pathlib import Path
+
+import jibo_block_rpc
 
 BLOCK = 4096
 SECTOR = 512
@@ -125,6 +130,24 @@ def _read_image(stream, first, count):
     return stream.read(count * BLOCK)
 
 
+def _matches(device, image, first, count):
+    """Whether the device's blocks equal the image's; by SHA-256 when the device can hash them."""
+    expected = _read_image(image, first, count)
+    if hasattr(device, "hashes"):
+        return device.hashes(first * BLOCK, count) == [
+            hashlib.sha256(expected[i * BLOCK:(i + 1) * BLOCK]).digest() for i in range(count)]
+    return device.read(first * BLOCK, count * BLOCK) == expected
+
+
+def write_var_edit(reference, edited, directory, dfu_listing, transport, whole_write, log=print):
+    """Fast path for a var edit: changed blocks through the loader's block mailbox when it lists
+    jibo-block-v1, else ``whole_write(edited)`` (today's whole-var write)."""
+    if not jibo_block_rpc.available(dfu_listing):
+        log("This loader has no block mailbox, so all of var is written.")
+        return whole_write(edited)
+    return write_changed_blocks(jibo_block_rpc.BlockRpc(transport, "var"), reference, edited, directory, log)
+
+
 def write_changed_blocks(device, reference, edited, directory, log=print):
     """Write only the blocks that differ between reference and edited to device (read(offset, n) /
     write(offset, data), byte offsets inside the partition). Verified before and after; the original
@@ -140,7 +163,7 @@ def write_changed_blocks(device, reference, edited, directory, log=print):
     record_path.write_text(json.dumps(record))
     with Path(reference).open("rb") as ref, Path(edited).open("rb") as new:
         for first, count in ranges(checked):
-            if device.read(first * BLOCK, count * BLOCK) != _read_image(ref, first, count):
+            if not _matches(device, ref, first, count):
                 record["status"] = "live blocks differ"
                 record_path.write_text(json.dumps(record))
                 raise BlockError("Jibo's storage doesn't match the copy BEep edited (block {}), so nothing "
@@ -160,7 +183,7 @@ def write_changed_blocks(device, reference, edited, directory, log=print):
             device.write(first * BLOCK, _read_image(new, first, count))
         log("Reading every written block back…")
         for first, count in ranges(changed):
-            if device.read(first * BLOCK, count * BLOCK) != _read_image(new, first, count):
+            if not _matches(device, new, first, count):
                 record["status"] = "verification failed"
                 record_path.write_text(json.dumps(record))
                 raise BlockError("Block {} didn't read back as written. The original blocks are saved in {} "

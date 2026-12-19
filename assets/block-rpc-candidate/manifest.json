@@ -1,0 +1,9 @@
+{
+ "kind": "experimental-file-rpc-loader",
+ "source_commit": "2cdc542 + firmware/block-rpc.patch (branch loader-block-rpc)",
+ "size_bytes": 419584,
+ "sha256": "fba53088747b646bf344173fba61982ec7f25f96570e914a011c5f73acda50c0",
+ "toolchain": "arm-linux-gnueabihf-gcc 15.2.0 (Ubuntu), dtc 1.7.2; NOT the pinned Buildroot 2015.11 GCC 4.9.3",
+ "hardware_tested": false,
+ "hardware_test": "None. Never booted on a robot."
+}
