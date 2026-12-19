@@ -6,3 +6,4 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef unsigned long long lbaint_t;
 typedef unsigned long ulong;
+typedef uint64_t u64;

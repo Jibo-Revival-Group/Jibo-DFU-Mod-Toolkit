@@ -1,0 +1,615 @@
+diff --git a/drivers/dfu/Makefile b/drivers/dfu/Makefile
+index 4c2ccf8..00408a9 100644
+--- a/drivers/dfu/Makefile
++++ b/drivers/dfu/Makefile
+@@ -8,6 +8,7 @@
+ obj-$(CONFIG_USB_FUNCTION_DFU) += dfu.o
+ obj-$(CONFIG_DFU_MMC) += dfu_mmc.o
+ obj-$(CONFIG_JIBO_DFU_BLOCK_RPC) += jibo_block_rpc.o
++obj-$(CONFIG_JIBO_DFU_FAST_READ) += jibo_fast_read.o
+ obj-$(CONFIG_DFU_NAND) += dfu_nand.o
+ obj-$(CONFIG_DFU_RAM) += dfu_ram.o
+ obj-$(CONFIG_DFU_SF) += dfu_sf.o
+diff --git a/drivers/dfu/dfu_mmc.c b/drivers/dfu/dfu_mmc.c
+index 4bdaf91..816d434 100644
+--- a/drivers/dfu/dfu_mmc.c
++++ b/drivers/dfu/dfu_mmc.c
+@@ -276,7 +276,8 @@ static int mmc_block_op(enum dfu_op op, struct dfu_entity *dfu,
+ 	     !strcmp(dfu->name, "jibo-dfu-v1") ||
+ 	     !strcmp(dfu->name, "jibo-file-v1") ||
+ 	     !strcmp(dfu->name, "jibo-dfu-queue-v1") ||
+-	     !strcmp(dfu->name, "jibo-block-v1")))
++	     !strcmp(dfu->name, "jibo-block-v1") ||
++	     !strcmp(dfu->name, "jibo-fast-read-v1")))
+ 		return -EPERM;
+ 	/* skills-* writes are allowed only for generated, exact GPT slices. */
+ 	if (op == DFU_OP_WRITE && !strncmp(dfu->name, "skills-", 7) &&
+diff --git a/drivers/dfu/jibo_fast_read.c b/drivers/dfu/jibo_fast_read.c
+new file mode 100644
+index 0000000..b949bb2
+--- /dev/null
++++ b/drivers/dfu/jibo_fast_read.c
+@@ -0,0 +1,157 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Jibo fast read: stream a sector range of one allow-listed GPT partition as
++ * chunks for the bulk interface in f_jibo_fast_read.c.  Read-only: nothing here
++ * writes eMMC.  The partition is found by GPT name with the same checks as the
++ * file/block mailboxes, and every range is checked against it.
++ */
++#include <common.h>
++#include <blk.h>
++#include <part.h>
++#include <u-boot/sha256.h>
++#include <asm/unaligned.h>
++#include <jibo_fast_read.h>
++
++#define JFR_KIND_DATA 1
++#define JFR_KIND_ZERO 2
++#define JFR_KIND_END 3
++#define JFR_KIND_ERROR 4
++#define JFR_STATUS_BAD_REQUEST 1
++#define JFR_STATUS_RANGE 2
++#define JFR_STATUS_PARTITION 6
++#define JFR_STATUS_IO 7
++
++static int jfr_name_ok(const char *name)
++{
++	return !strcmp(name, "rootfsA") || !strcmp(name, "rootfsB") ||
++		!strcmp(name, "services") || !strcmp(name, "skills") ||
++		!strcmp(name, "var");
++}
++
++/* dfu_mmc.c's jibo_file_partition, looked up by name: unique, inside the disk, no overlap. */
++static int jfr_partition(struct blk_desc *dev, const char *label,
++			 disk_partition_t *part)
++{
++	disk_partition_t other;
++	u64 end, other_end;
++	int i, index = 0;
++
++	if (!dev || dev->blksz != 512 || dev->lba < 67)
++		return -1;
++	for (i = 1; i <= 128; ++i) {
++		if (part_get_info(dev, i, &other) ||
++		    strncmp((char *)other.name, label, sizeof(other.name)))
++			continue;
++		if (index)
++			return -1;
++		index = i;
++		*part = other;
++	}
++	if (!index || part->blksz != 512 || !part->size || part->start < 34 ||
++	    part->start > dev->lba || part->size > dev->lba - part->start)
++		return -1;
++	end = (u64)part->start + part->size;
++	if (end > dev->lba - 33)
++		return -1;
++	for (i = 1; i <= 128; ++i) {
++		if (i == index || part_get_info(dev, i, &other))
++			continue;
++		if (!other.size || other.start > dev->lba ||
++		    other.size > dev->lba - other.start)
++			return -1;
++		other_end = (u64)other.start + other.size;
++		if (part->start < other_end && other.start < end)
++			return -1;
++	}
++	return 0;
++}
++
++void jibo_fast_read_start(struct jibo_fast_read *s, struct blk_desc *dev,
++			  const u8 *request, unsigned int request_len)
++{
++	static const u8 magic[8] = { 'J', 'I', 'B', 'O', 'F', 'R', '1', 0 };
++	static const u8 zero[16];
++	disk_partition_t part;
++	char label[16];
++	u64 start, count;
++
++	memset(s, 0, sizeof(*s));
++	s->active = 1;
++	s->tag = request_len >= 12 ? get_unaligned_le32(request + 8) : 0;
++	sha256_starts(&s->sha);
++	if (request_len != JIBO_FAST_READ_REQUEST || memcmp(request, magic, 8) ||
++	    get_unaligned_le32(request + 12) || memcmp(request + 48, zero, 16) ||
++	    !memchr(request + 16, 0, 16)) {
++		s->status = JFR_STATUS_BAD_REQUEST;
++		return;
++	}
++	memcpy(label, request + 16, sizeof(label));
++	start = get_unaligned_le64(request + 32);
++	count = get_unaligned_le64(request + 40);
++	if (!jfr_name_ok(label) || jfr_partition(dev, label, &part)) {
++		s->status = JFR_STATUS_PARTITION;
++		return;
++	}
++	if (!count || start >= part.size || count > part.size - start) {
++		s->status = JFR_STATUS_RANGE;
++		return;
++	}
++	s->dev = dev;
++	s->base = part.start;
++	s->next = start;
++	s->end = start + count;
++}
++
++static int jfr_all_zero(const u8 *data, unsigned int len)
++{
++	const unsigned long *word = (const unsigned long *)data;
++	unsigned int i;
++
++	for (i = 0; i < len / sizeof(*word); ++i)
++		if (word[i])
++			return 0;
++	return 1;
++}
++
++unsigned int jibo_fast_read_next(struct jibo_fast_read *s, u8 *buf)
++{
++	u8 *data = buf + JIBO_FAST_READ_HEADER;
++	u64 count;
++	u32 length = 0;
++	u8 kind = JFR_KIND_ERROR;
++
++	if (!s->active)
++		return 0;
++	memset(buf, 0, JIBO_FAST_READ_HEADER);
++	memcpy(buf, "JFR1", 4);
++	put_unaligned_le32(s->tag, buf + 8);
++	put_unaligned_le64(s->next * 512, buf + 16);
++	if (!s->status && s->next == s->end) {
++		kind = JFR_KIND_END;
++		sha256_finish(&s->sha, buf + 24);
++		s->active = 0;
++	} else if (!s->status) {
++		count = s->end - s->next;
++		if (count > JIBO_FAST_READ_CHUNK / 512)
++			count = JIBO_FAST_READ_CHUNK / 512;
++		if (blk_dread(s->dev, s->base + s->next, count, data) != count) {
++			s->status = JFR_STATUS_IO;
++		} else {
++			length = count * 512;
++			/* The trailer hashes the range as read, zero chunks included. */
++			sha256_update(&s->sha, data, length);
++			kind = jfr_all_zero(data, length) ? JFR_KIND_ZERO :
++				JFR_KIND_DATA;
++			s->next += count;
++		}
++	}
++	if (s->status) {
++		kind = JFR_KIND_ERROR;
++		buf[5] = s->status;
++		length = 0;
++		s->active = 0;
++	}
++	buf[4] = kind;
++	put_unaligned_le32(length, buf + 12);
++	return JIBO_FAST_READ_HEADER + (kind == JFR_KIND_DATA ? length : 0);
++}
+diff --git a/drivers/usb/gadget/Makefile b/drivers/usb/gadget/Makefile
+index c915c79..d35802c 100644
+--- a/drivers/usb/gadget/Makefile
++++ b/drivers/usb/gadget/Makefile
+@@ -20,6 +20,7 @@ obj-$(CONFIG_CI_UDC)	+= ci_udc.o
+ obj-$(CONFIG_USB_GADGET_DOWNLOAD) += g_dnl.o
+ obj-$(CONFIG_USB_FUNCTION_THOR) += f_thor.o
+ obj-$(CONFIG_USB_FUNCTION_DFU) += f_dfu.o
++obj-$(CONFIG_JIBO_DFU_FAST_READ) += f_jibo_fast_read.o
+ obj-$(CONFIG_USB_FUNCTION_MASS_STORAGE) += f_mass_storage.o
+ obj-$(CONFIG_USB_FUNCTION_FASTBOOT) += f_fastboot.o
+ endif
+diff --git a/drivers/usb/gadget/ci_udc.c b/drivers/usb/gadget/ci_udc.c
+index 04db541..5b05861 100644
+--- a/drivers/usb/gadget/ci_udc.c
++++ b/drivers/usb/gadget/ci_udc.c
+@@ -349,7 +349,22 @@ static int ci_ep_enable(struct usb_ep *ep,
+ static int ci_ep_disable(struct usb_ep *ep)
+ {
+ 	struct ci_ep *ci_ep = container_of(ep, struct ci_ep, ep);
++#ifdef CONFIG_JIBO_DFU_FAST_READ
++	struct ci_udc *udc = (struct ci_udc *)controller.ctrl->hcor;
++	int num, in;
+ 
++	/*
++	 * Drop what the endpoint still holds, so a function that dequeued its
++	 * requests can enable it again and prime a new one.
++	 */
++	if (ci_ep->desc) {
++		num = ci_ep->desc->bEndpointAddress & USB_ENDPOINT_NUMBER_MASK;
++		in = (ci_ep->desc->bEndpointAddress & USB_DIR_IN) != 0;
++		if (num)
++			writel(in ? EPT_TX(num) : EPT_RX(num), &udc->epflush);
++	}
++	ci_ep->req_primed = false;
++#endif
+ 	ci_ep->desc = NULL;
+ 	return 0;
+ }
+diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
+index 3dd53a5..36846d9 100644
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -880,6 +880,11 @@ unknown:
+ 			       cdev->config->next_interface_id, intf);
+ 			if (cdev->config->next_interface_id == 1)
+ 				f = cdev->config->interface[intf];
++#ifdef CONFIG_JIBO_DFU_FAST_READ
++			/* DFU stays interface 0; the fast-read interface takes no such requests. */
++			if (cdev->config->next_interface_id == 2 && intf == 0)
++				f = cdev->config->interface[0];
++#endif
+ 			break;
+ 		}
+ 
+diff --git a/drivers/usb/gadget/f_dfu.c b/drivers/usb/gadget/f_dfu.c
+index 87874ef..9939799 100644
+--- a/drivers/usb/gadget/f_dfu.c
++++ b/drivers/usb/gadget/f_dfu.c
+@@ -26,6 +26,9 @@
+ #include <dfu.h>
+ #include <g_dnl.h>
+ #include "f_dfu.h"
++#ifdef CONFIG_JIBO_DFU_FAST_READ
++#include <jibo_fast_read.h>
++#endif
+ 
+ struct f_dfu {
+ 	struct usb_function		usb_function;
+@@ -851,7 +854,18 @@ int dfu_add(struct usb_configuration *c)
+ 	debug("%s: cdev: 0x%p gadget:0x%p gadget->ep0: 0x%p\n", __func__,
+ 	       c->cdev, c->cdev->gadget, c->cdev->gadget->ep0);
+ 
++#ifdef CONFIG_JIBO_DFU_FAST_READ
++	{
++		int ret = dfu_bind_config(c);
++
++		/* DFU must work even if the fast-read interface can't be added. */
++		if (!ret && jibo_fast_read_add(c))
++			puts("Jibo fast read unavailable\n");
++		return ret;
++	}
++#else
+ 	return dfu_bind_config(c);
++#endif
+ }
+ 
+ DECLARE_GADGET_BIND_CALLBACK(usb_dnl_dfu, dfu_add);
+diff --git a/drivers/usb/gadget/f_jibo_fast_read.c b/drivers/usb/gadget/f_jibo_fast_read.c
+new file mode 100644
+index 0000000..b906ddc
+--- /dev/null
++++ b/drivers/usb/gadget/f_jibo_fast_read.c
+@@ -0,0 +1,280 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Jibo fast read: a vendor-class bulk interface beside DFU in the same
++ * configuration (vendor class so no OS binds it as a disk).  A 64-byte request
++ * on bulk OUT starts a read-only stream (jibo_fast_read.c); chunks go out on
++ * bulk IN from two buffers, so eMMC fills one while USB sends the other.  A new
++ * request replaces the current stream; chunks already queued keep their old tag.
++ */
++#include <common.h>
++#include <errno.h>
++#include <malloc.h>
++#include <mmc.h>
++#include <linux/usb/ch9.h>
++#include <linux/usb/gadget.h>
++#include <linux/usb/composite.h>
++#include <jibo_fast_read.h>
++
++#define JFR_BUFFERS 2
++#define JFR_OUT_SIZE 512
++
++static u8 jfr_buf[JFR_BUFFERS][JIBO_FAST_READ_HEADER + JIBO_FAST_READ_CHUNK]
++	__aligned(ARCH_DMA_MINALIGN);
++static u8 jfr_out_buf[JFR_OUT_SIZE] __aligned(ARCH_DMA_MINALIGN);
++
++struct f_jfr {
++	struct usb_function func;
++	struct usb_ep *in_ep, *out_ep;
++	struct usb_request *in_req[JFR_BUFFERS], *out_req;
++	int busy[JFR_BUFFERS], enabled;
++	struct jibo_fast_read stream;
++};
++
++static struct f_jfr *jfr;
++
++static struct usb_interface_descriptor jfr_intf = {
++	.bLength = USB_DT_INTERFACE_SIZE,
++	.bDescriptorType = USB_DT_INTERFACE,
++	.bNumEndpoints = 2,
++	.bInterfaceClass = USB_CLASS_VENDOR_SPEC,
++	.bInterfaceSubClass = 0x4a,	/* 'J' */
++	.bInterfaceProtocol = 0x46,	/* 'F' */
++};
++
++static struct usb_endpoint_descriptor jfr_fs_in = {
++	.bLength = USB_DT_ENDPOINT_SIZE,
++	.bDescriptorType = USB_DT_ENDPOINT,
++	.bEndpointAddress = USB_DIR_IN,
++	.bmAttributes = USB_ENDPOINT_XFER_BULK,
++	.wMaxPacketSize = cpu_to_le16(64),
++};
++
++static struct usb_endpoint_descriptor jfr_fs_out = {
++	.bLength = USB_DT_ENDPOINT_SIZE,
++	.bDescriptorType = USB_DT_ENDPOINT,
++	.bEndpointAddress = USB_DIR_OUT,
++	.bmAttributes = USB_ENDPOINT_XFER_BULK,
++	.wMaxPacketSize = cpu_to_le16(64),
++};
++
++static struct usb_endpoint_descriptor jfr_hs_in = {
++	.bLength = USB_DT_ENDPOINT_SIZE,
++	.bDescriptorType = USB_DT_ENDPOINT,
++	.bEndpointAddress = USB_DIR_IN,
++	.bmAttributes = USB_ENDPOINT_XFER_BULK,
++	.wMaxPacketSize = cpu_to_le16(512),
++};
++
++static struct usb_endpoint_descriptor jfr_hs_out = {
++	.bLength = USB_DT_ENDPOINT_SIZE,
++	.bDescriptorType = USB_DT_ENDPOINT,
++	.bEndpointAddress = USB_DIR_OUT,
++	.bmAttributes = USB_ENDPOINT_XFER_BULK,
++	.wMaxPacketSize = cpu_to_le16(512),
++};
++
++static struct usb_descriptor_header *jfr_fs_function[] = {
++	(struct usb_descriptor_header *)&jfr_intf,
++	(struct usb_descriptor_header *)&jfr_fs_in,
++	(struct usb_descriptor_header *)&jfr_fs_out,
++	NULL,
++};
++
++static struct usb_descriptor_header *jfr_hs_function[] = {
++	(struct usb_descriptor_header *)&jfr_intf,
++	(struct usb_descriptor_header *)&jfr_hs_in,
++	(struct usb_descriptor_header *)&jfr_hs_out,
++	NULL,
++};
++
++static struct usb_string jfr_string_defs[] = {
++	[0].s = "jibo-fast-read-v1",
++	{ }
++};
++
++static struct usb_gadget_strings jfr_string_table = {
++	.language = 0x0409,
++	.strings = jfr_string_defs,
++};
++
++static struct usb_gadget_strings *jfr_strings[] = {
++	&jfr_string_table,
++	NULL,
++};
++
++/* Fill every idle buffer with the next chunk, in order (the IN queue is FIFO). */
++static void jfr_pump(void)
++{
++	unsigned int len;
++	int i;
++
++	for (i = 0; i < JFR_BUFFERS; ++i) {
++		if (jfr->busy[i])
++			continue;
++		len = jibo_fast_read_next(&jfr->stream, jfr_buf[i]);
++		if (!len)
++			return;
++		jfr->in_req[i]->length = len;
++		jfr->busy[i] = 1;
++		if (usb_ep_queue(jfr->in_ep, jfr->in_req[i], 0)) {
++			jfr->busy[i] = 0;
++			jfr->stream.active = 0;
++			return;
++		}
++	}
++}
++
++static void jfr_in_complete(struct usb_ep *ep, struct usb_request *req)
++{
++	if (!jfr || !jfr->enabled)
++		return;
++	jfr->busy[(unsigned long)req->context] = 0;
++	if (req->status) {
++		jfr->stream.active = 0;	/* the host sees the gap and gives up */
++		return;
++	}
++	jfr_pump();
++}
++
++static void jfr_out_complete(struct usb_ep *ep, struct usb_request *req)
++{
++	struct mmc *mmc;
++
++	if (!jfr || !jfr->enabled || req->status)
++		return;
++	mmc = find_mmc_device(0);
++	if (mmc && (mmc_init(mmc) || blk_select_hwpart_devnum(IF_TYPE_MMC, 0, 0)))
++		mmc = NULL;
++	jibo_fast_read_start(&jfr->stream, mmc ? &mmc->block_dev : NULL,
++			     req->buf, req->actual);
++	req->length = JFR_OUT_SIZE;
++	usb_ep_queue(jfr->out_ep, req, 0);
++	jfr_pump();
++}
++
++static void jfr_disable(struct usb_function *f)
++{
++	int i;
++
++	if (!jfr->enabled)
++		return;
++	jfr->enabled = 0;
++	jfr->stream.active = 0;
++	for (i = 0; i < JFR_BUFFERS; ++i) {
++		usb_ep_dequeue(jfr->in_ep, jfr->in_req[i]);
++		jfr->busy[i] = 0;
++	}
++	usb_ep_dequeue(jfr->out_ep, jfr->out_req);
++	usb_ep_disable(jfr->in_ep);
++	usb_ep_disable(jfr->out_ep);
++}
++
++static int jfr_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
++{
++	struct usb_gadget *gadget = f->config->cdev->gadget;
++	int hs = gadget_is_dualspeed(gadget) && gadget->speed == USB_SPEED_HIGH;
++
++	jfr_disable(f);
++	if (alt || usb_ep_enable(jfr->in_ep, hs ? &jfr_hs_in : &jfr_fs_in))
++		return -EINVAL;
++	if (usb_ep_enable(jfr->out_ep, hs ? &jfr_hs_out : &jfr_fs_out)) {
++		usb_ep_disable(jfr->in_ep);
++		return -EINVAL;
++	}
++	jfr->enabled = 1;
++	jfr->out_req->length = JFR_OUT_SIZE;
++	if (usb_ep_queue(jfr->out_ep, jfr->out_req, 0)) {
++		jfr_disable(f);
++		return -EIO;
++	}
++	return 0;
++}
++
++static void jfr_free_requests(void)
++{
++	int i;
++
++	for (i = 0; i < JFR_BUFFERS; ++i)
++		if (jfr->in_req[i])
++			usb_ep_free_request(jfr->in_ep, jfr->in_req[i]);
++	if (jfr->out_req)
++		usb_ep_free_request(jfr->out_ep, jfr->out_req);
++}
++
++static int jfr_bind(struct usb_configuration *c, struct usb_function *f)
++{
++	struct usb_gadget *gadget = c->cdev->gadget;
++	int i, id;
++
++	/* Endpoints first: a failure here leaves no interface number behind. */
++	jfr->in_ep = usb_ep_autoconfig(gadget, &jfr_fs_in);
++	if (!jfr->in_ep)
++		return -ENODEV;
++	jfr->in_ep->driver_data = c->cdev;
++	jfr->out_ep = usb_ep_autoconfig(gadget, &jfr_fs_out);
++	if (!jfr->out_ep)
++		return -ENODEV;
++	jfr->out_ep->driver_data = c->cdev;
++	for (i = 0; i < JFR_BUFFERS; ++i) {
++		jfr->in_req[i] = usb_ep_alloc_request(jfr->in_ep, 0);
++		if (!jfr->in_req[i])
++			goto nomem;
++		jfr->in_req[i]->buf = jfr_buf[i];
++		jfr->in_req[i]->context = (void *)(unsigned long)i;
++		jfr->in_req[i]->complete = jfr_in_complete;
++	}
++	jfr->out_req = usb_ep_alloc_request(jfr->out_ep, 0);
++	if (!jfr->out_req)
++		goto nomem;
++	jfr->out_req->buf = jfr_out_buf;
++	jfr->out_req->complete = jfr_out_complete;
++	jfr_hs_in.bEndpointAddress = jfr_fs_in.bEndpointAddress;
++	jfr_hs_out.bEndpointAddress = jfr_fs_out.bEndpointAddress;
++
++	id = usb_string_id(c->cdev);
++	if (id < 0)
++		goto nomem;
++	jfr_string_defs[0].id = id;
++	jfr_intf.iInterface = id;
++	id = usb_interface_id(c, f);
++	if (id < 0)
++		goto nomem;
++	jfr_intf.bInterfaceNumber = id;
++	return 0;
++nomem:
++	jfr_free_requests();
++	return -ENOMEM;
++}
++
++static void jfr_unbind(struct usb_configuration *c, struct usb_function *f)
++{
++	jfr_disable(f);
++	jfr_free_requests();
++	free(jfr);
++	jfr = NULL;
++}
++
++int jibo_fast_read_add(struct usb_configuration *c)
++{
++	int ret;
++
++	if (jfr)
++		return -EBUSY;
++	jfr = calloc(1, sizeof(*jfr));
++	if (!jfr)
++		return -ENOMEM;
++	jfr->func.name = "jibo-fast-read";
++	jfr->func.descriptors = jfr_fs_function;
++	jfr->func.hs_descriptors = jfr_hs_function;
++	jfr->func.strings = jfr_strings;
++	jfr->func.bind = jfr_bind;
++	jfr->func.unbind = jfr_unbind;
++	jfr->func.set_alt = jfr_set_alt;
++	jfr->func.disable = jfr_disable;
++	ret = usb_add_function(c, &jfr->func);
++	if (ret) {
++		free(jfr);
++		jfr = NULL;
++	}
++	return ret;
++}
+diff --git a/include/configs/kein-baseboard.h b/include/configs/kein-baseboard.h
+index 00bc741..a3b1289 100644
+--- a/include/configs/kein-baseboard.h
++++ b/include/configs/kein-baseboard.h
+@@ -102,6 +102,8 @@
+ #define CONFIG_JIBO_DFU_QUEUE
+ /* Block mailbox: jibo-block-v1, jibo-block-<partition>-in/-out. */
+ #define CONFIG_JIBO_DFU_BLOCK_RPC
++/* Read-only bulk stream beside DFU: jibo-fast-read-v1. */
++#define CONFIG_JIBO_DFU_FAST_READ
+ #undef CONFIG_BOOTCOUNT_LIMIT
+ #undef CONFIG_BOOTCOUNT_ENV
+ 
+diff --git a/include/jibo_fast_read.h b/include/jibo_fast_read.h
+new file mode 100644
+index 0000000..d426ada
+--- /dev/null
++++ b/include/jibo_fast_read.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __JIBO_FAST_READ_H
++#define __JIBO_FAST_READ_H
++
++#include <common.h>
++#include <blk.h>
++#include <u-boot/sha256.h>
++
++/* Wire format: firmware/fast-read.md in the Jibo DFU toolkit. */
++#define JIBO_FAST_READ_REQUEST 64
++#define JIBO_FAST_READ_HEADER 64	/* = ARCH_DMA_MINALIGN: data stays DMA-aligned */
++#define JIBO_FAST_READ_CHUNK (128 * 1024)
++
++struct jibo_fast_read {
++	struct blk_desc *dev;
++	lbaint_t base;		/* partition start, absolute sector */
++	u64 next, end;		/* partition-relative sectors */
++	u32 tag;
++	u8 status;		/* nonzero: the next chunk reports this error */
++	u8 active;		/* a chunk (data, error or the end) is still owed */
++	sha256_context sha;
++};
++
++/* Parse one request; the stream then owes chunks until jibo_fast_read_next returns 0. */
++void jibo_fast_read_start(struct jibo_fast_read *s, struct blk_desc *dev,
++			  const u8 *request, unsigned int request_len);
++/* Fill buf (HEADER + CHUNK bytes, DMA-aligned) with the next chunk; return its length or 0. */
++unsigned int jibo_fast_read_next(struct jibo_fast_read *s, u8 *buf);
++
++struct usb_configuration;
++int jibo_fast_read_add(struct usb_configuration *c);
++
++#endif

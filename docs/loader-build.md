@@ -70,16 +70,21 @@ The same method rebuilding the unmodified queued-transfer loader gives 415,264 b
 device trees are otherwise identical). So the method compiles this tree, but its output is different
 code that has to be proven on a robot.
 
-The block-mailbox candidate is `assets/block-rpc-candidate/loader.bin`, 419,584 bytes padded
-(raw 419,573), SHA-256 `fba53088747b646bf344173fba61982ec7f25f96570e914a011c5f73acda50c0`, with its
-manifest and ShofEL entry payloads (`scripts/build_file_level_entry.py --loader
-assets/block-rpc-candidate/loader.bin --build-payloads`, arm-none-eabi-gcc 14: `intermezzo.bin`
-matches the pinned one, `dfu_stage2.bin` is 10,008 bytes, SHA-256
-`b06e961d738bdd7bec65806f0a08938513ddabe7a1b793c4cdbbfce27b449c88`; the same compiler gives a
+`--fast-read-candidate` (needs `--block-rpc-candidate`) also applies `firmware/fast-read.patch`, the
+read-only bulk stream for backups described in [fast-read.md](../firmware/fast-read.md).
+
+The candidate in `assets/block-rpc-candidate/` now carries both: built with
+`--file-level-candidate --dfu-queue-candidate --block-rpc-candidate --fast-read-candidate`, it is
+424,320 bytes padded (raw 424,305), SHA-256
+`252b0d6ca6550e3478ebc94d0747ce78e2f5edc19a2ad97160ac3317a3e846d4` (the block-mailbox-only build was
+419,584 bytes, `fba53088…`). Its manifest and ShofEL entry payloads match it
+(`scripts/build_file_level_entry.py --loader assets/block-rpc-candidate/loader.bin --build-payloads`,
+arm-none-eabi-gcc 14: `intermezzo.bin` matches the pinned one, `dfu_stage2.bin` is 10,008 bytes,
+SHA-256 `c1dda8eb96532e0adbadf7ba8455539eaf354212ab3d4cbe13c15385a2d58270`; the same compiler gives a
 10,008-byte stage for the pinned loader too, against the pinned 9,992). `assets/loader.bin`,
 `assets/manifest.json`, `assets/entry-payloads` and `scripts/package.py`'s pin are unchanged. Promote
 the candidate (copy it over those and update the pins) only after the hardware checks in
-block-write.md, ideally rebuilt with the pinned GCC 4.9.3 toolchain first.
+block-write.md and fast-read.md, ideally rebuilt with the pinned GCC 4.9.3 toolchain first.
 
 The script enables the file RPC and eMMC-CID USB serial, then checks that the file RPC object was compiled. Its protocol and supported ext4 layouts are described in [the file-level protocol](../firmware/file-level-protocol.md).
 

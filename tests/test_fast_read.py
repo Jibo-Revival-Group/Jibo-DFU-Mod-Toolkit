@@ -1,0 +1,448 @@
+"""The fast read (firmware/fast-read.patch): the loader's C stream code, compiled for the host from the
+patch, against an independent Python model, chunk for chunk; and jibo_fast_read over a fake libusb
+whose device is that model or the C code itself.
+cd tests && PYTHONPATH=.. python3 -m unittest test_fast_read"""
+import ctypes
+import hashlib
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import jibo_dfu_bounded as bounded
+import jibo_dfu_libusb as dfu_libusb
+import jibo_dfu_pipeline as pipeline
+import jibo_fast_read as fast
+from test_dfu_libusb import FakeLibusb
+
+ROOT = Path(__file__).resolve().parents[1]
+STUBS = Path(__file__).resolve().parent / "fakes/block_rpc_c"
+HOST_CC = shutil.which("cc") or shutil.which("gcc")
+SECTORS = 4096                      # a 2 MiB disk
+NO_FAIL = 2 ** 64 - 1
+# GPT-like table: (name, start, size). var is 5 whole chunks plus 10 sectors.
+TABLE = [("boot", 34, 100), ("var", 200, 1290), ("skills", 1500, 2000), ("services", 3600, 400)]
+
+
+def make_disk():
+    disk = bytearray(SECTORS * 512)
+    for sector in range(SECTORS):
+        if (sector // 256) % 2 == 0 or sector % 7 == 0:   # zero chunks only where a whole chunk is clear
+            disk[sector * 512:(sector + 1) * 512] = bytes((sector + i) % 251 + 1 for i in range(512))
+    var_start = TABLE[1][1]
+    disk[(var_start + 256) * 512:(var_start + 512) * 512] = bytes(256 * 512)   # var chunk 1 is all zero
+    return disk
+
+
+def header(kind, tag, length, offset, status=0, sha=bytes(32)):
+    return fast.HEADER.pack(fast.HEADER_MAGIC, kind, status, tag, length, offset, sha)
+
+
+class Model:
+    """jibo_fast_read.c written again in Python: the same checks, chunks and trailer."""
+
+    def __init__(self, disk, table, fail_sector=None):
+        self.disk, self.table, self.fail_sector = disk, table, fail_sector
+        self.chunks = []
+
+    def partition(self, label):
+        lba = len(self.disk) // 512
+        found = [entry for entry in self.table if entry[0] == label]
+        if len(found) != 1 or lba < 67:
+            return None
+        _name, start, size = found[0]
+        if not size or start < 34 or start > lba or size > lba - start or start + size > lba - 33:
+            return None
+        for other in self.table:
+            if other is not found[0] and (not other[2] or other[1] > lba or other[2] > lba - other[1] or
+                                          (start < other[1] + other[2] and other[1] < start + size)):
+                return None
+        return start, size
+
+    def start(self, request):
+        tag = struct.unpack_from("<I", request, 8)[0] if len(request) >= 12 else 0
+        self.chunks = []
+
+        def error(status, at=0):
+            self.chunks.append(header(fast.ERROR, tag, 0, at, status))
+
+        if len(request) != 64 or request[:8] != fast.REQUEST_MAGIC or request[12:16] != bytes(4) or \
+                request[48:] != bytes(16) or 0 not in request[16:32]:
+            return error(1)
+        label = request[16:32].split(b"\0", 1)[0].decode("latin-1")
+        start, count = struct.unpack_from("<QQ", request, 32)
+        found = self.partition(label) if label in fast.PARTITIONS else None
+        if not found:
+            return error(6)
+        base, size = found
+        if not count or start >= size or count > size - start:
+            return error(2)
+        digest, sector = hashlib.sha256(), start
+        while sector < start + count:
+            n = min(start + count - sector, fast.CHUNK // 512)
+            if self.fail_sector is not None and base + sector <= self.fail_sector < base + sector + n:
+                return error(7, sector * 512)
+            data = bytes(self.disk[(base + sector) * 512:(base + sector + n) * 512])
+            digest.update(data)
+            if any(data):
+                self.chunks.append(header(fast.DATA, tag, len(data), sector * 512) + data)
+            else:
+                self.chunks.append(header(fast.ZERO, tag, len(data), sector * 512))
+            sector += n
+        self.chunks.append(header(fast.END, tag, 0, sector * 512, sha=digest.digest()))
+
+    def next(self):
+        return self.chunks.pop(0) if self.chunks else None
+
+
+class CRunner:
+    """drivers/dfu/jibo_fast_read.c taken straight out of firmware/fast-read.patch, built for the host."""
+
+    def __init__(self, directory, disk, table, fail_sector=None):
+        patch_text = (ROOT / "firmware/fast-read.patch").read_text()
+        for name in ("drivers/dfu/jibo_fast_read.c", "include/jibo_fast_read.h"):
+            body = patch_text.split("+++ b/" + name + "\n", 1)[1].split("\ndiff --git", 1)[0]
+            lines = body.splitlines()[1:]  # the @@ line
+            (Path(directory) / Path(name).name).write_text("\n".join(line[1:] for line in lines) + "\n")
+        library = Path(directory) / "fast_read.so"
+        subprocess.run([HOST_CC, "-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-I", str(STUBS), "-I", str(directory),
+                        "-o", str(library), str(STUBS / "fast_read_harness.c"),
+                        str(Path(directory) / "jibo_fast_read.c")], check=True, capture_output=True)
+        self.lib = ctypes.CDLL(str(library))
+        self.hash = None
+
+        def starts():
+            self.hash = hashlib.sha256()
+
+        def update(data, length):
+            self.hash.update(ctypes.string_at(data, length))
+
+        def finish(out):
+            ctypes.memmove(out, self.hash.digest(), 32)
+
+        self.callbacks = (ctypes.CFUNCTYPE(None)(starts),
+                          ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint)(update),
+                          ctypes.CFUNCTYPE(None, ctypes.c_void_p)(finish))
+        self.disk = (ctypes.c_uint8 * len(disk)).from_buffer_copy(disk)
+        self.lib.harness_init(*self.callbacks, self.disk, ctypes.c_ulonglong(len(disk) // 512),
+                              ctypes.c_ulonglong(NO_FAIL if fail_sector is None else fail_sector))
+        for name, start, size in table:
+            self.lib.harness_partition(name.encode(), ctypes.c_ulonglong(start), ctypes.c_ulonglong(size))
+        # 64-byte aligned, like the loader's DMA buffers.
+        self.raw = ctypes.create_string_buffer(fast.HEADER.size + fast.CHUNK + 64)
+        self.buffer = ctypes.addressof(self.raw) + (-ctypes.addressof(self.raw)) % 64
+
+    def start(self, request):
+        self.lib.harness_start(request, ctypes.c_uint(len(request)))
+
+    def next(self):
+        length = self.lib.harness_next(ctypes.c_void_p(self.buffer))
+        return ctypes.string_at(self.buffer, length) if length else None
+
+
+def vectors():
+    req = lambda name, start, count, tag: fast.request(name, start, count, tag)
+    good = req("var", 0, 1290, 1)
+    return [
+        ("whole var", good),
+        ("var middle", req("var", 100, 700, 2)),
+        ("one sector", req("var", 1289, 1, 3)),
+        ("skills", req("skills", 0, 2000, 4)),
+        ("past the end", req("var", 1289, 2, 5)),
+        ("start past the end", req("var", 1290, 1, 6)),
+        ("zero count", req("var", 0, 0, 7)),
+        ("huge count", req("var", 1, 2 ** 64 - 1, 8)),
+        ("not allow-listed", req("boot", 0, 1, 9)),
+        ("missing", req("rootfsA", 0, 1, 10)),
+        ("raw emmc name", req("emmc-000", 0, 1, 11)),
+        ("bad magic", b"JIBOFR2\0" + good[8:]),
+        ("short", good[:63]),
+        ("long", good + b"\0"),
+        ("reserved field", good[:12] + b"\1\0\0\0" + good[16:]),
+        ("reserved tail", good[:63] + b"\1"),
+        ("unterminated name", good[:16] + b"varvarvarvarvarv" + good[32:]),
+        ("name with suffix", good[:16] + b"var\0x" + bytes(11) + good[32:]),
+        ("empty", b""),
+    ]
+
+
+def drain(loader, request):
+    loader.start(request)
+    chunks = []
+    while True:
+        chunk = loader.next()
+        if chunk is None:
+            return chunks
+        chunks.append(chunk)
+
+
+@unittest.skipUnless(HOST_CC, "a host C compiler is required")
+class LoaderCodeMatchesTheModelTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+
+    def runner(self, table=TABLE, fail_sector=None):
+        directory = Path(self.temp.name) / str(len(list(Path(self.temp.name).iterdir())))
+        directory.mkdir()
+        return CRunner(directory, make_disk(), table, fail_sector)
+
+    def test_every_vector_streams_byte_for_byte_like_the_model(self):
+        runner, model = self.runner(), Model(make_disk(), TABLE)
+        for label, request in vectors():
+            with self.subTest(label):
+                self.assertEqual(drain(runner, request), drain(model, request))
+
+    def test_chunks_zero_runs_and_trailer(self):
+        disk = make_disk()
+        chunks = drain(self.runner(), fast.request("var", 0, 1290, 77))
+        kinds = [fast.HEADER.unpack_from(chunk)[1] for chunk in chunks]
+        self.assertEqual(kinds, [fast.DATA, fast.ZERO, fast.DATA, fast.DATA, fast.DATA, fast.DATA, fast.END])
+        self.assertEqual(len(chunks[1]), 64)
+        self.assertEqual(len(chunks[5]), 64 + 10 * 512)
+        whole = bytes(disk[200 * 512:(200 + 1290) * 512])
+        self.assertEqual(fast.HEADER.unpack_from(chunks[-1])[6], hashlib.sha256(whole).digest())
+        self.assertTrue(all(fast.HEADER.unpack_from(chunk)[3] == 77 for chunk in chunks))
+
+    def test_partition_table_problems_are_refused(self):
+        bad_tables = {
+            "duplicate name": TABLE + [("var", 3000, 10)],
+            "overlap": TABLE + [("other", 1400, 200)],
+            "past the usable end": [("var", 4000, 70)],
+            "inside the primary GPT": [("var", 20, 100)],
+        }
+        for label, table in bad_tables.items():
+            with self.subTest(label):
+                request = fast.request("var", 0, 1, 5)
+                chunks = drain(self.runner(table), request)
+                self.assertEqual(chunks, drain(Model(make_disk(), table), request))
+                self.assertEqual(fast.HEADER.unpack_from(chunks[0])[1:3], (fast.ERROR, 6))
+
+    def test_read_errors_stop_the_stream_with_an_error_chunk(self):
+        request = fast.request("var", 0, 1290, 3)
+        chunks = drain(self.runner(fail_sector=200 + 600), request)
+        self.assertEqual(chunks, drain(Model(make_disk(), TABLE, fail_sector=800), request))
+        self.assertEqual(fast.HEADER.unpack_from(chunks[-1])[1:3], (fast.ERROR, 7))
+        self.assertEqual(fast.HEADER.unpack_from(chunks[-1])[5], 512 * 512)
+
+    def test_a_new_request_replaces_the_stream(self):
+        runner = self.runner()
+        runner.start(fast.request("var", 0, 1290, 1))
+        runner.next()
+        self.assertEqual(drain(runner, fast.request("var", 0, 1, 2)), drain(Model(make_disk(), TABLE),
+                                                                           fast.request("var", 0, 1, 2)))
+
+
+# -- The host side over a fake libusb --------------------------------------------------------------
+
+def descriptors(with_fast_read=True):
+    device = struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x200, 0, 0, 0, 64, bounded.VID, bounded.PID, 0, 1, 2, 3, 1)
+    dfu = bytes([9, 4, 0, 0, 0, 0xFE, 1, 2, 4])
+    vendor = bytes([9, 4, 1, 0, 2, 0xFF, 0x4A, 0x46, 5]) + bytes([7, 5, 0x81, 2, 0, 2, 0]) + \
+        bytes([7, 5, 0x01, 2, 0, 2, 0])
+    body = dfu + (vendor if with_fast_read else b"")
+    config = struct.pack("<BBHBBBBB", 9, 2, 9 + len(body), 2 if with_fast_read else 1, 1, 0, 0x80, 50) + body
+    return device + config
+
+
+class FastReadLibusb(FakeLibusb):
+    """Bulk OUT requests go to loader.start, every bulk IN gets loader.next(); faults are injected per chunk."""
+
+    def __init__(self, loader, with_fast_read=True, before=(), mangle=None, **options):
+        super().__init__(None, **options)
+        self.loader, self.raw = loader, descriptors(with_fast_read)
+        self.before = list(before)       # chunks Jibo still had queued from an earlier stream
+        self.mangle = mangle or (lambda index, chunk: (0, chunk))
+        self.index, self.requests = 0, []
+
+    def libusb_control_transfer(self, _handle, request_type, request, value, _index, buffer, length, _timeout):
+        response = (self.raw[:18] if value >> 8 == 1 else self.raw[18:])[:length]
+        ctypes.memmove(buffer, response, len(response))
+        return len(response)
+
+    def libusb_handle_events_timeout_completed(self, _context, _timeout, _completed):
+        if self.cancelled:
+            transfer = self.cancelled.pop(0)
+        elif self.queue:
+            transfer = self.queue.pop(0)
+            assert transfer.type == dfu_libusb._LIBUSB_TRANSFER_TYPE_BULK
+            if transfer.endpoint == 0x01:
+                data = ctypes.string_at(transfer.buffer, transfer.length)
+                self.requests.append(data)
+                self.loader.start(data)
+                transfer.status, transfer.actual_length = 0, transfer.length
+            else:
+                assert transfer.endpoint == 0x81
+                chunk = self.before.pop(0) if self.before else self.loader.next()
+                status = 2      # LIBUSB_TRANSFER_TIMED_OUT: Jibo had nothing to send
+                if chunk is not None:
+                    status, chunk = self.mangle(self.index, chunk)
+                    self.index += 1
+                    if len(chunk) > transfer.length:
+                        status, chunk = 6, chunk[:transfer.length]
+                    ctypes.memmove(transfer.buffer, chunk, len(chunk))
+                transfer.status, transfer.actual_length = status, len(chunk or b"")
+        else:
+            return 0
+        transfer.callback(ctypes.addressof(transfer))
+        return 0
+
+
+class Sink:
+    def __init__(self):
+        self.calls, self.image = [], bytearray()
+
+    def __call__(self, kind, offset, value):
+        self.calls.append((kind, offset, value if kind == "zero" else len(value)))
+        data = bytes(value) if kind == "zero" else value
+        self.image[offset:offset + len(data)] = data
+
+
+class HostTests(unittest.TestCase):
+    def read(self, lib, name="var", start=0, count=1290, progress=None):
+        sink = Sink()
+        with patch.object(dfu_libusb, "_load", return_value=lib):
+            digest = fast.read_partition("1-1", name, start, count, sink, progress)
+        return digest, sink
+
+    def expected(self, start=0, count=1290):
+        disk = make_disk()
+        return bytes(disk[(200 + start) * 512:(200 + start + count) * 512])
+
+    def test_available_reads_the_listing_names_and_descriptors(self):
+        self.assertTrue(fast.available('Found DFU: [0955:701a] alt=3, name="jibo-fast-read-v1", serial="x"'))
+        self.assertFalse(fast.available('Found DFU: [0955:701a] alt=3, name="jibo-block-v1", serial="x"'))
+        self.assertTrue(fast.available({"var", "jibo-fast-read-v1"}))
+        self.assertFalse(fast.available(["var"]))
+        self.assertTrue(fast.available(descriptors()))
+        self.assertFalse(fast.available(descriptors(with_fast_read=False)))
+        self.assertFalse(fast.available(descriptors()[:-3]))
+        self.assertEqual(fast._interface(descriptors()), (1, 0x81, 0x01))
+
+    def test_streams_in_order_with_zero_runs_and_checks_the_sha256(self):
+        lib = FastReadLibusb(Model(make_disk(), TABLE))
+        seen = []
+        digest, sink = self.read(lib, progress=seen.append)
+        whole = self.expected()
+        self.assertEqual(digest, hashlib.sha256(whole).hexdigest())
+        self.assertEqual(bytes(sink.image), whole)
+        self.assertEqual([call[:2] for call in sink.calls],
+                         [("data", 0), ("zero", 131072), ("data", 262144), ("data", 393216), ("data", 524288),
+                          ("data", 655360)])
+        self.assertEqual(sink.calls[1][2], 131072)
+        self.assertEqual(seen[-1], len(whole))
+        self.assertEqual(lib.max_outstanding, fast.DEPTH)
+        self.assertEqual(lib.calls[-3:], [("release", 1), "close", "exit"])
+        self.assertIn(("claim", 1), lib.calls)
+        self.assertTrue(lib.idle())
+
+    def test_offsets_are_from_the_partition_start(self):
+        digest, sink = self.read(FastReadLibusb(Model(make_disk(), TABLE)), start=10, count=10)
+        self.assertEqual(sink.calls, [("data", 10 * 512, 10 * 512)])
+        self.assertEqual(digest, hashlib.sha256(self.expected(10, 10)).hexdigest())
+
+    @unittest.skipUnless(HOST_CC, "a host C compiler is required")
+    def test_the_loaders_own_code_as_the_device(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lib = FastReadLibusb(CRunner(temp, make_disk(), TABLE))
+            digest, sink = self.read(lib)
+        self.assertEqual(bytes(sink.image), self.expected())
+        self.assertEqual(digest, hashlib.sha256(self.expected()).hexdigest())
+
+    def test_a_sha256_mismatch_raises(self):
+        def corrupt_trailer(index, chunk):
+            if fast.HEADER.unpack_from(chunk)[1] == fast.END:
+                chunk = chunk[:24] + bytes(32) + chunk[56:]
+            return 0, chunk
+        with self.assertRaisesRegex(fast.FastReadError, "SHA-256 mismatch"):
+            self.read(FastReadLibusb(Model(make_disk(), TABLE), mangle=corrupt_trailer))
+
+    def test_data_changed_in_flight_raises(self):
+        def flip(index, chunk):
+            return 0, chunk[:-1] + bytes([chunk[-1] ^ 1]) if index == 2 else chunk
+        with self.assertRaisesRegex(fast.FastReadError, "SHA-256 mismatch"):
+            self.read(FastReadLibusb(Model(make_disk(), TABLE), mangle=flip))
+
+    def test_short_dropped_and_stalled_transfers_raise(self):
+        faults = {
+            "short": lambda index, chunk: (0, chunk[:-512] if index == 2 else chunk),
+            "dropped": lambda index, chunk: (0, b"") if index == 2 else (0, chunk),
+            "stall": lambda index, chunk: (4 if index == 2 else 0, chunk),
+            "overflow": lambda index, chunk: (0, chunk + bytes(fast.CHUNK) if index == 2 else chunk),
+        }
+        for label, mangle in faults.items():
+            with self.subTest(label):
+                lib = FastReadLibusb(Model(make_disk(), TABLE), mangle=mangle)
+                with self.assertRaises(fast.FastReadError) as caught:
+                    self.read(lib)
+                self.assertNotIsInstance(caught.exception, fast.FastReadUnavailable)
+                self.assertTrue(lib.idle())
+
+    def test_a_missing_chunk_or_end_raises(self):
+        model = Model(make_disk(), TABLE)
+        original = model.start
+
+        def start(request):
+            original(request)
+            del model.chunks[2]
+        model.start = start
+        with self.assertRaisesRegex(fast.FastReadError, "skipped"):
+            self.read(FastReadLibusb(model))
+
+        model = Model(make_disk(), TABLE)
+        model.start = lambda request, original=model.start: (original(request), model.chunks.pop())
+        with self.assertRaises(fast.FastReadError):
+            self.read(FastReadLibusb(model))
+
+    def test_leftover_chunks_of_an_abandoned_stream_are_skipped(self):
+        old = Model(make_disk(), TABLE)
+        old.start(fast.request("var", 0, 1290, 999))
+        lib = FastReadLibusb(Model(make_disk(), TABLE), before=[old.next(), old.next()[:100], b"garbage"])
+        digest, sink = self.read(lib)
+        self.assertEqual(bytes(sink.image), self.expected())
+        self.assertEqual(digest, hashlib.sha256(self.expected()).hexdigest())
+
+    def test_loader_errors(self):
+        with self.assertRaisesRegex(fast.FastReadError, "outside the partition") as caught:
+            self.read(FastReadLibusb(Model(make_disk(), TABLE)), count=1291)
+        self.assertNotIsInstance(caught.exception, fast.FastReadUnavailable)
+        with self.assertRaisesRegex(fast.FastReadError, "read error"):
+            self.read(FastReadLibusb(Model(make_disk(), TABLE, fail_sector=800)))
+        with self.assertRaises(fast.FastReadUnavailable):
+            self.read(FastReadLibusb(Model(make_disk(), TABLE)), name="rootfsA")
+
+    def test_fallbacks_raise_unavailable_before_touching_the_sink(self):
+        sink = Sink()
+        cases = {
+            "not allow-listed": lambda: fast.read_partition("1-1", "boot", 0, 1, sink),
+            "raw emmc": lambda: fast.read_partition("1-1", "emmc-000", 0, 1, sink),
+        }
+        with patch.object(dfu_libusb, "_load", side_effect=pipeline.DfuTransferError("no libusb")):
+            cases["no libusb"] = lambda: fast.read_partition("1-1", "var", 0, 1, sink)
+            for label, call in cases.items():
+                with self.subTest(label), self.assertRaises(fast.FastReadUnavailable):
+                    call()
+        for label, lib in {"old loader": FastReadLibusb(Model(make_disk(), TABLE), with_fast_read=False),
+                           "no device": FastReadLibusb(Model(make_disk(), TABLE), present=False),
+                           "claim refused": FastReadLibusb(Model(make_disk(), TABLE), claim_rc=-3),
+                           "Jibo never answers": FastReadLibusb(Model(make_disk(), TABLE),
+                                                                mangle=lambda i, c: (2, b""))}.items():
+            with self.subTest(label), self.assertRaises(fast.FastReadUnavailable):
+                self.read(lib)
+            self.assertTrue(lib.idle() or label == "no device")
+        self.assertEqual(sink.calls, [])
+        with self.assertRaises(ValueError):
+            fast.read_partition("1-1", "var", 0, 0, sink)
+
+    def test_wire_sizes(self):
+        self.assertEqual(fast.REQUEST.size, 64)
+        self.assertEqual(fast.HEADER.size, 64)
+        # Every chunk ends in a short packet, so each lands in its own transfer.
+        self.assertTrue(all((fast.HEADER.size + n * 512) % 512 for n in range(fast.CHUNK // 512 + 1)))
+
+
+if __name__ == "__main__":
+    unittest.main()

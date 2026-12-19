@@ -28,6 +28,7 @@ import jibo_dfu_pipeline as pipeline
 
 _LIBUSB_ERROR_NOT_FOUND = -5
 _LIBUSB_TRANSFER_TYPE_CONTROL = 0
+_LIBUSB_TRANSFER_TYPE_BULK = 2
 # libusb_transfer_status -> the negative errno usbfs reports, so the pipeline's messages match.
 _TRANSFER_STATUS = {0: 0, 1: -errno.EIO, 2: -errno.ETIMEDOUT, 3: -errno.ENOENT,
                     4: -errno.EPIPE, 5: -errno.ENODEV, 6: -errno.EOVERFLOW}
@@ -161,7 +162,7 @@ class LibusbDevice:
         self._pending.discard(address)
         self._completed.append(address)
 
-    def submit(self, urb):
+    def submit(self, urb, endpoint=0, transfer_type=_LIBUSB_TRANSFER_TYPE_CONTROL):
         address = ctypes.addressof(urb)
         transfer = self._transfers.get(address)
         if transfer is None:
@@ -173,8 +174,8 @@ class LibusbDevice:
         item = transfer.contents
         item.dev_handle = ctypes.cast(self.handle, ctypes.c_void_p)
         item.flags = 0
-        item.endpoint = 0
-        item.type = _LIBUSB_TRANSFER_TYPE_CONTROL
+        item.endpoint = endpoint
+        item.type = transfer_type
         item.timeout = int(pipeline.TRANSFER_TIMEOUT_SECONDS * 1000)
         item.length = urb.buffer_length
         item.buffer = urb.buffer

@@ -2,10 +2,10 @@
   "kind": "shofel-entry-arm-payloads",
   "shofel_commit": "31ac3a260c8a1501869aff6690b3b9ad4904ef58",
   "patch_sha256": "947b88116f01e4e5e27eb688473cd820ba5281c7360a35960a1e121284baa452",
-  "loader_sha256": "fba53088747b646bf344173fba61982ec7f25f96570e914a011c5f73acda50c0",
+  "loader_sha256": "252b0d6ca6550e3478ebc94d0747ce78e2f5edc19a2ad97160ac3317a3e846d4",
   "files_sha256": {
     "intermezzo.bin": "c1989c4f459d4c1be6906548a4846997ca4f8b9b46dedeaf77e2b25068045bcc",
-    "dfu_stage2.bin": "b06e961d738bdd7bec65806f0a08938513ddabe7a1b793c4cdbbfce27b449c88"
+    "dfu_stage2.bin": "c1dda8eb96532e0adbadf7ba8455539eaf354212ab3d4cbe13c15385a2d58270"
   },
   "toolchain": "arm-none-eabi-gcc 14 (Ubuntu); never run on a robot"
 }
