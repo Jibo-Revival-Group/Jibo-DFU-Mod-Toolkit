@@ -1,4 +1,5 @@
-"""Mod Jibo's USB install of 5x1 (used by BEep): BEnch onto the services partition (/usr/local), BEam's
+"""Mod Jibo's USB install of 5x1 (used by BEep): BEnch's system onto both root filesystem slots (rootfsA/B),
+BEnch's services onto the services partition (/usr/local), BEam's
 skills onto a never-set-up Jibo's skills partition (/opt), and the var edit that points him at BEaker
 for his software update. Every partition write is changed 4 KiB blocks only: checked before, and
 checked again (as SHA-256 per block) after.
@@ -14,7 +15,6 @@ and the skills partition is edited in a sparse local copy that holds only the bl
 import hashlib
 import json
 import os
-import re
 import shutil
 import struct
 import subprocess
@@ -28,13 +28,14 @@ from jibo_blocks import _has_super, ranges
 BLOCK = 4096
 ZERO = bytes(BLOCK)
 SERVICES_SIZE = 2_097_152_000
+ROOTFS_SIZE = 1_048_576_000  # each of rootfsA and rootfsB
+SLOTS = ("rootfsA", "rootfsB")
 FEATURES = "none,has_journal,dir_index,extent,uninit_bg"  # exactly the stock 13.0.0 images' set
 OTA_ENDPOINT = "http://joap.5x1.com:80"  # BEaker; the same endpoint PM writes (keys kept)
 CREDENTIALS = "/jibo/credentials.json"  # /var/jibo/credentials.json
 OTA_QUEUE = "/jibo/ota.json"  # a queued update the stock updater would resume at boot
 SKILLS_ROOT = "/jibo/Jibo/Skills"  # /opt/jibo/Jibo/Skills: the skills partition is mounted on /opt
 BEAM = ("@be/be", "jibo-tbd", "oobe-config", "jibo-diagnostics", "fin-goods-test")  # BEaker subsystem = folder
-MIN_OS = (13, 0, 0)  # older Jibo systems have Node 4, which can't run BEnch (fs.constants)
 WRITE_UNITS = 256  # 1 MiB per write request
 
 
@@ -235,17 +236,6 @@ class Ext4:
                 return None
         return number
 
-    def file(self, path):
-        """A regular file's bytes, or None."""
-        number = self.lookup(path)
-        if number is None:
-            return None
-        raw = self.inode(number)
-        if struct.unpack_from("<H", raw, 0)[0] & 0xF000 != 0x8000:
-            return None
-        size = struct.unpack_from("<I", raw, 4)[0]
-        return b"".join(self.block(b) for b in self.blocks(raw))[:size]
-
     def removal(self, path):
         """debugfs commands that delete path and everything under it (children first). Reads every
         inode, folder block, extent/indirect block and attribute block the deletion touches."""
@@ -410,17 +400,19 @@ def _populate(root, entries, everyone=False):
             lines += ["symlink " + quoted + " " + _q(extra), "sif " + quoted + " uid " + str(uid),
                       "sif " + quoted + " gid " + str(gid)]
             continue
-        else:
-            lines.append("mknod {} {} {} {}".format(quoted, *extra))
+        else:  # debugfs's mknod puts the whole name, slashes included, in the current folder
+            folder, base = path.rsplit("/", 1)
+            lines += ["cd " + _q(folder or "/"), "mknod {} {} {} {}".format(_q(base), *extra), "cd /"]
             kind_bits = 0o020000 if extra[0] == "c" else 0o060000
         lines += ["sif {} mode 0{:o}".format(quoted, kind_bits | mode & 0o7777),
                   "sif {} uid {}".format(quoted, uid), "sif {} gid {}".format(quoted, gid)]
     return lines
 
 
-def build_image(package, image, work, size=SERVICES_SIZE, label="services"):
+def build_image(package, image, work, size=SERVICES_SIZE, label="services", inode_ratio=8192):
     """A complete ext4 image of the partition from a BEaker package, the same size as the partition,
-    in the stock images' format (1 KiB blocks, 128-byte inodes, the stock feature set)."""
+    in the stock images' format (1 KiB blocks, 128-byte inodes, the stock feature set). The system
+    (label rootfs) uses the stock rootfs.ext4's and the robot's own mke2fs.conf inode ratio, 16384."""
     image = Path(image)
     entries = package_entries(package, Path(work) / "package")
     seed = str(uuid.uuid5(uuid.NAMESPACE_URL, "5x1:" + images.sha256_file(package)))
@@ -428,7 +420,7 @@ def build_image(package, image, work, size=SERVICES_SIZE, label="services"):
     with image.open("wb") as stream:
         stream.truncate(size)
     made = subprocess.run([_tool("mke2fs"), "-q", "-F", "-t", "ext4", "-O", FEATURES, "-b", "1024", "-I", "128",
-                           "-i", "8192", "-m", "5", "-L", label, "-U", seed,
+                           "-i", str(inode_ratio), "-m", "5", "-L", label, "-U", seed,
                            "-E", "hash_seed={},root_owner=0:0".format(seed),
                            images._host_path(image), str(size // 1024)],
                           capture_output=True, text=True, timeout=600, env=_env())
@@ -551,13 +543,23 @@ def replace_folders(device, size, packages, work, reference=None, log=print):
             "rollback": str(rollback)}
 
 
-# -- Reading Jibo: his system version ------------------------------------------------------------
+# -- Reading Jibo: his system slots --------------------------------------------------------------
 
-def os_version(source, size):
-    """The Jibo system version in a root partition ("Release-13.0.0-…" in /usr/bin/jibo-version), or None."""
-    data = Ext4(source.read, size).file("/usr/bin/jibo-version")
-    match = data and re.search(rb"Release-(\d+)\.(\d+)\.(\d+)", data)
-    return tuple(int(part) for part in match.groups()) if match else None
+def write_order(sources):
+    """Root slots in the order to write them: the slot Jibo probably doesn't boot first, so the one he
+    boots stays as it was until the new system is written and checked in the other.
+    U-Boot boots activeroot (its environment is in eMMC boot1, which the USB loader can't reach). Each
+    boot mounts only that slot read-write, raising its ext4 mount count, and Jibo's updater ends an os
+    update by copying the booted slot over the other (equal counts), so the higher count is the slot he
+    booted last. Equal or unreadable: rootfsA, U-Boot's default. sources: {slot: read(offset, length) or None}."""
+    def mounts(slot):
+        try:
+            sb = sources.get(slot) and sources[slot].read(1024, 1024)
+        except Exception:  # an unreadable slot is written first; it can't be the one that boots
+            return -1
+        return struct.unpack_from("<H", sb, 0x34)[0] if sb and struct.unpack_from("<H", sb, 0x38)[0] == 0xEF53 else -1
+    booted = "rootfsB" if mounts("rootfsB") > mounts("rootfsA") else "rootfsA"
+    return [slot for slot in SLOTS if slot != booted] + [booted]
 
 
 # -- var: mode, Wi-Fi, and BEaker for updates ----------------------------------------------------

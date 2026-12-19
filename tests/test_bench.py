@@ -53,7 +53,7 @@ class FileReader(bench.FileSource):
     pass
 
 
-def make_package(path, files=(), dirs=(), links=(), uid=0, gid=1000):
+def make_package(path, files=(), dirs=(), links=(), uid=0, gid=1000, devices=()):
     """A BEaker-format package: an outer tar with ./filesystem.tar.bz2 (and a postinstall)."""
     inner = io.BytesIO()
     with tarfile.open(fileobj=inner, mode="w:bz2") as tar:
@@ -71,6 +71,10 @@ def make_package(path, files=(), dirs=(), links=(), uid=0, gid=1000):
         for name, target in links:
             info = tarfile.TarInfo("./" + name)
             info.type, info.linkname, info.uid, info.gid = tarfile.SYMTYPE, target, uid, gid
+            tar.addfile(info)
+        for name, major, minor in devices:
+            info = tarfile.TarInfo("./" + name)
+            info.type, info.mode, info.devmajor, info.devminor = tarfile.CHRTYPE, 0o600, major, minor
             tar.addfile(info)
     with tarfile.open(path, "w") as outer:
         for name, data in (("./filesystem.tar.bz2", inner.getvalue()), ("./postinstall", b"#!/bin/sh\nexit 0\n")):
@@ -288,18 +292,65 @@ class SkillsEditTests(unittest.TestCase):
 
 
 @unittest.skipUnless(TOOLS, "ext4 tools are required")
-class OsVersionTests(unittest.TestCase):
-    def test_reads_the_release_from_jibo_version_and_none_without_it(self):
-        with tempfile.TemporaryDirectory() as temp:
-            tree = Path(temp) / "tree"
-            (tree / "usr/bin").mkdir(parents=True)
-            (tree / "usr/bin/jibo-version").write_bytes(b"\x7fELF" + os.urandom(3000) + b"Release-3.3.4-20171010\x00")
-            image = Path(temp) / "rootfs.img"
-            subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-O", bench.FEATURES, "-b", "1024", "-d", str(tree),
-                            str(image), "8192"], check=True)
-            self.assertEqual(bench.os_version(bench.FileSource(image), image.stat().st_size), (3, 3, 4))
-            subprocess.run(["debugfs", "-w", "-R", "rm /usr/bin/jibo-version", str(image)], capture_output=True)
-            self.assertIsNone(bench.os_version(bench.FileSource(image), image.stat().st_size))
+class SystemTests(unittest.TestCase):
+    """BEnch's system (the os package) into Jibo's two root slots."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.size = 64 * MIB
+
+    def slot(self, name, mounts, release=b"Release-3.3.4-20171010"):
+        tree = self.work / ("tree-" + name)
+        (tree / "usr/bin").mkdir(parents=True)
+        (tree / "usr/bin/jibo-version").write_bytes(os.urandom(3000) + release + b"\x00")
+        image = self.work / (name + ".img")
+        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-O", bench.FEATURES, "-b", "1024", "-d", str(tree),
+                        str(image), str(self.size // 1024)], check=True)
+        subprocess.run(["debugfs", "-w", "-R", "ssv mnt_count {}".format(mounts), str(image)], check=True, capture_output=True)
+        fill_free(image)
+        return image
+
+    def test_the_slot_jibo_booted_last_is_written_last(self):
+        a, b = self.slot("rootfsA", 7), self.slot("rootfsB", 3)
+        self.assertEqual(bench.write_order({"rootfsA": FileReader(a), "rootfsB": FileReader(b)}), ["rootfsB", "rootfsA"])
+        self.assertEqual(bench.write_order({"rootfsA": FileReader(b), "rootfsB": FileReader(a)}), ["rootfsA", "rootfsB"])
+        # equal (both slots the same after an update), unknown, or a slot that isn't ext4: U-Boot's default, rootfsA
+        self.assertEqual(bench.write_order({"rootfsA": FileReader(a), "rootfsB": FileReader(a)}), ["rootfsB", "rootfsA"])
+        self.assertEqual(bench.write_order({}), ["rootfsB", "rootfsA"])
+        junk = self.work / "junk.img"
+        junk.write_bytes(os.urandom(4096))
+        self.assertEqual(bench.write_order({"rootfsA": FileReader(junk), "rootfsB": FileReader(b)}), ["rootfsA", "rootfsB"])
+
+        class Broken:
+            def read(self, offset, length):
+                raise OSError("USB")
+        self.assertEqual(bench.write_order({"rootfsA": Broken(), "rootfsB": FileReader(b)}), ["rootfsA", "rootfsB"])
+
+    def test_the_system_image_is_a_stock_format_rootfs_and_only_changed_blocks_go_to_jibo(self):
+        files = [("usr/bin/jibo-version", b"Release-13.1.0-20261204\x00", 0o755), ("sbin/init", os.urandom(200000), 0o755),
+                 ("boot/jibo.fit", os.urandom(2 * MIB), 0o644), ("usr/bin/sudo", b"suid", 0o4755)]
+        package = make_package(self.work / "bench-os.tar", files, dirs=("usr", "usr/bin", "sbin", "boot", "dev"), gid=0,
+                               devices=(("dev/console", 5, 1),))
+        image = bench.build_image(package, self.work / "rootfs.img", self.work / "build", size=self.size, label="rootfs",
+                                  inode_ratio=16384)
+        info = subprocess.run(["dumpe2fs", "-h", str(image)], capture_output=True, text=True).stdout
+        self.assertIn("Filesystem volume name:   rootfs", info)
+        self.assertIn("Inode count:              {}".format(self.size // 16384), info)
+        self.assertIn("Filesystem features:      has_journal dir_index extent uninit_bg\n", info)
+        self.assertEqual(image.stat().st_size, self.size)
+        self.assertIn("Mode:  04755", debugfs(image, "stat /usr/bin/sudo"))
+        self.assertEqual(fsck(image).returncode, 0)
+        self.assertRegex(debugfs(image, "stat /dev/console"), r"Type: character special\s+Mode:  0600[\s\S]*major/minor number: 05:01")
+        robot = self.slot("rootfsB", 1)
+        device = FakeDevice(robot)
+        self.assertEqual(bench.install_image(device, image, log=lambda line: None, label="system")["status"], "verified")
+        self.assertEqual(fsck(robot).returncode, 0)
+        for name, data, _ in files:
+            self.assertEqual(images._extract(robot, "/" + name, self.work / "out"), data)
+        self.assertTrue(device.written_units() <= bench.Ext4(bench.FileSource(image).read, self.size).allocated())
+        self.assertEqual(device.reads, [])
 
 
 @unittest.skipUnless(TOOLS, "ext4 tools are required")
