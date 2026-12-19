@@ -505,8 +505,17 @@ def replace_folders(device, size, packages, work, reference=None, log=print):
             lines += ["mkdir " + _q(parent), "sif " + _q(parent) + " mode 040777"]
         made.add(parent)
         lines += ["mkdir " + _q(path), "sif " + _q(path) + " mode 040777"] + _populate(path, entries, everyone=True)
+    result = apply_edit(device, fs, before, lines, work, log)
+    shutil.rmtree(work / "packages", ignore_errors=True)
+    return result
+
+
+def apply_edit(device, fs, before, lines, work, log=print, label="skills", again="Run Mod Jibo again"):
+    """Run debugfs lines on fs's sparse copy (an Ext4 with an image; before = fs.allocated()), then write only
+    the changed blocks to device: checked first, new data before metadata, superblock last, all read back."""
+    work = Path(work)
     for _ in range(4):  # a block debugfs changed without BEep having read it first: read it, start over
-        log("Putting the new skills into a copy of Jibo's skills filesystem…")
+        log("Putting the new {} into a copy of Jibo's filesystem…".format(label))
         _debugfs(fs.image, lines, work)
         changed = fs.changed()
         unread = [u for u in changed if u not in fs.units and u in before]
@@ -516,13 +525,11 @@ def replace_folders(device, size, packages, work, reference=None, log=print):
             fs.unit(unit)
         fs.reset()
     else:
-        raise BenchError("BEep couldn't plan the skills change safely, so nothing was written.")
-    shutil.rmtree(work / "packages", ignore_errors=True)
+        raise BenchError("BEep couldn't plan the {} change safely, so nothing was written.".format(label))
     known = sorted(u for u in changed if u in fs.units)
     log("Checking {} blocks on Jibo before writing…".format(len(known)))
     if _differing(device, known, fs.units.__getitem__):
-        raise BenchError("Jibo's skills partition doesn't match what BEep read, so nothing was written. "
-                         "Run Mod Jibo again.")
+        raise BenchError("Jibo's storage doesn't match what BEep read, so nothing was written. " + again + ".")
     rollback = work / "rollback-blocks.bin"
     with rollback.open("wb") as out:
         for unit in known:
@@ -531,14 +538,14 @@ def replace_folders(device, size, packages, work, reference=None, log=print):
     stream, local = _image_units(fs.image)
     with stream:
         fresh = sorted(set(changed) - set(known))  # blocks that were free: harmless if a write stops here
-        log("Writing {} MiB of new skills, then {} KiB of filesystem changes…".format(
-            len(fresh) * BLOCK >> 20, len(known) * BLOCK >> 10))
+        log("Writing {} MiB of new {}, then {} KiB of filesystem changes…".format(
+            len(fresh) * BLOCK >> 20, label, len(known) * BLOCK >> 10))
         _write(device, local, fresh, log)
         _write(device, local, [u for u in known if u], log)
         _write(device, local, [u for u in known if not u], log)  # the superblock last
         log("Checking every written block…")
         if _differing(device, changed, local):
-            raise BenchError("The skills didn't read back as written. Run Mod Jibo again to finish them.")
+            raise BenchError("The {} didn't read back as written. {} to finish.".format(label, again))
     fs.image.unlink()
     return {"status": "verified" if changed else "unchanged", "blocks": len(changed),
             "rollback": str(rollback)}

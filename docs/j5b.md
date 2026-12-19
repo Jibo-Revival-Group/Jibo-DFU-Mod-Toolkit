@@ -12,12 +12,12 @@ All integers are little-endian. Partition offsets are bytes from the start of th
 
 ```
 header     magic "JIBO5X1B" (8 bytes)
-           u16 major version (1), u16 minor version (0)
+           u16 major version (1), u16 minor version (1; 0 before file sets)
            u32 block size (4096)
            u32 metadata length M
            M bytes metadata (UTF-8 JSON)
            u32 CRC-32 (zlib) of every header byte before it
-data       each partition's records, one partition after another
+data       each partition's records, one partition after another, then the bytes of saved files
 index      UTF-8 JSON
 trailer    u64 index file offset, u64 index length, 32 bytes SHA-256 of the index, "J5BINDEX" (8 bytes)
 ```
@@ -53,8 +53,9 @@ Known when the backup starts:
 - `device_tag`: the robot's USB identity (`serial-sha256:<eMMC CID hash>`), the same value backup sets use
 - `beep_version`: the BEep that made it
 - `layout`: every partition Jibo's USB loader exposed: `{name, size_bytes, first_lba, last_lba}`
+- `scope`: `"full"` (whole partitions) or `"personal"` (var whole, plus file sets)
 - `planned`: the partitions this backup set out to save, in order (system first, then `skills` unless the
-  owner left out his memories, photos and skills)
+  owner left out his memories, photos and skills; only `var` for a personal backup)
 
 ## Index (footer JSON)
 
@@ -67,6 +68,25 @@ Known when the backup ends:
 - `status`: `"complete"`, or `"stopped"` when the owner stopped during a partition (that partition is left out
   entirely; the ones before it are whole and usable)
 - `robot_name`: Jibo's name when var was read and has one
+- `files` (1.1, personal backups only): file sets, each `{partition, roots, entries}`. `roots` are the paths
+  that were asked for inside that partition's filesystem (`/jibo/Knowledge` on the skills partition is
+  `/opt/jibo/Knowledge` on Jibo); a root Jibo didn't have has no entries. `entries` lists every folder,
+  file and symbolic link under the roots that were found, parents before children:
+  `{path, type ("dir", "file" or "link"), mode (permission bits), uid, gid, mtime (seconds), size}`, plus
+  `target` for a link, and `at` (file offset of its bytes, stored as they are, uncompressed) and `sha256`
+  for a file. Device nodes, sockets and pipes are left out. Hard links are saved once per name.
+
+## Personal backups
+
+A personal backup holds var whole (his identity and keys, mode, Wi-Fi, settings and the calibration on
+var) and file sets copied out of the other partitions file by file (`jibo_files.py`): on `skills`,
+`/jibo/Knowledge` (memories), `/jibo/Photos`, `/jibo/Recordings` and `/mfg` (factory calibration); on the
+first root slot that has it, every calibration file the toolkit's `jibo_calibration.ITEMS` lists outside var
+(`/etc/pointercal`). Only the filesystem metadata and those files' own blocks are read from Jibo. Restoring
+deletes each saved root on Jibo and recreates it exactly as saved, writing only changed blocks; nothing
+outside the roots changes. The toolkit's Restore refuses personal backups (BEep restores them).
+
+A 1.0 reader opens a 1.1 file and ignores `files`, so it sees a personal backup as var only.
 
 ## Random access
 
@@ -75,7 +95,9 @@ partition's `start`), seek there and walk record headers forward, skipping DATA 
 `offset`. DATA records are at most 1 MiB and map pairs are about 1 MiB apart, so a read touches a few MiB
 at most, however big the partition is.
 
-Random reads don't check the SHA-256 (they read part of a partition); `expand` and `verify` do.
+Random reads don't check the SHA-256 (they read part of a partition); `expand` and `verify` do. A saved
+file is read with `file_chunks(entry)`, which checks its SHA-256 at the end; `verify_files(partition)`
+checks every file of a set.
 
 ## Errors
 

@@ -1297,8 +1297,10 @@ def describe_j5b(path):
     try:
         if path.is_symlink() or not path.is_file():
             return entry
-        record = _j5b_set(j5b.Reader(path))
+        reader = j5b.Reader(path)
+        record = _j5b_set(reader)
         entry["stored_bytes"] = path.stat().st_size
+        entry["personal"] = bool(reader.file_sets)  # var plus his files (jibo_files), not whole partitions
     except (j5b.J5bError, OSError, KeyError, TypeError, AttributeError):
         return entry
     tag = record["device_tag"] if isinstance(record["device_tag"], str) else None
@@ -1385,6 +1387,9 @@ def check_backup_set_files(backup_set):
         for index, name in enumerate(reader.partitions, 1):
             print("Checking {} ({} of {})".format(name, index, len(reader.partitions)), flush=True)
             results.append({"name": name, "status": "match" if reader.verify(name) else "mismatch"})
+        for name in reader.file_sets:
+            print("Checking the files saved from {}".format(name), flush=True)
+            results.append({"name": name + " files", "status": "match" if reader.verify_files(name) else "mismatch"})
         return {"status": "checked", "manifest": str(manifest), "partitions": results,
                 "all_match": bool(results) and all(item["status"] == "match" for item in results)}
     try:
@@ -1565,6 +1570,9 @@ def restore_partitions(backup_set, partitions=None, port=None, dfu_util=None,
 
 def _restore_partitions(manifest, partitions, port, dfu_util, out, confirmation):
     packed = _open_j5b(manifest) if manifest.suffix == J5B_SUFFIX else None
+    if packed and packed.file_sets:
+        raise DfuError("This is a personal backup (his settings and files, not whole partitions). Restore it with "
+                       "BEep. No partition was written.")
     try:
         source = _j5b_set(packed) if packed else json.loads(manifest.read_text())
     except (OSError, ValueError) as exc:

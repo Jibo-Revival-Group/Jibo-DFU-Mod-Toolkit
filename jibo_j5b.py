@@ -3,7 +3,8 @@
 Format: docs/j5b.md. Writer takes data in order through sink(kind, offset, data_or_length), the same
 signature the fast USB reader uses; plain DFU chunks go in as "data" and empty blocks are found here.
 Reader expands partitions byte for byte (checked against their SHA-256) and reads any range through
-the index without scanning the file.
+the index without scanning the file. A personal backup also holds file sets: files copied out of a
+partition's filesystem one by one (begin_files, then add_file for each), each with its own SHA-256.
 """
 import bisect
 import hashlib
@@ -15,7 +16,7 @@ from pathlib import Path
 
 MAGIC = b"JIBO5X1B"
 END_MAGIC = b"J5BINDEX"
-VERSION = (1, 0)
+VERSION = (1, 1)  # 1.1 added file sets (index "files"); 1.0 readers ignore them
 BLOCK = 4096
 MAX_DATA = 1 << 20  # largest DATA record: bounds how far a random read scans from a map point
 MAP_STEP = 1 << 20  # a map point at the first record starting at least this far past the last one
@@ -41,7 +42,7 @@ class Writer:
         meta = json.dumps(metadata, sort_keys=True).encode()
         head = HEAD.pack(MAGIC, VERSION[0], VERSION[1], BLOCK, len(meta)) + meta
         self.out.write(head + struct.pack("<I", zlib.crc32(head)))
-        self.partitions, self.current = [], None
+        self.partitions, self.current, self.file_sets = [], None, []
 
     def begin(self, name, size):
         if self.current or any(p["name"] == name for p in self.partitions):
@@ -140,6 +141,27 @@ class Writer:
         self.current = None
         return part["sha256"]
 
+    def begin_files(self, partition, roots):
+        """Start a file set: the files under roots (paths inside partition's filesystem) follow as add_file calls."""
+        if self.current:
+            raise J5bError("Partition {} is still open.".format(self.current["name"]))
+        self.file_sets.append({"partition": partition, "roots": list(roots), "entries": []})
+
+    def add_file(self, entry, chunks=()):
+        """entry: path, type (dir, file or link), mode, uid, gid, mtime, size, and target for a link. A file's
+        bytes come as chunks, stored as they are right here; its offset and SHA-256 go into the index."""
+        item, digest, length = dict(entry), hashlib.sha256(), 0
+        if item["type"] == "file":
+            item["at"] = self.out.tell()
+            for chunk in chunks:
+                self.out.write(chunk)
+                digest.update(chunk)
+                length += len(chunk)
+            if length != item["size"]:
+                raise J5bError("{} changed size while it was copied.".format(item["path"]))
+            item["sha256"] = digest.hexdigest()
+        self.file_sets[-1]["entries"].append(item)
+
     def abandon(self):
         """Drop the partition being written (a stopped read); the ones before it stay."""
         if self.current:
@@ -150,7 +172,8 @@ class Writer:
     def finish(self, path=None, **extra):
         """Write the index and trailer, then move the file to path (default: the one given at the start)."""
         self.abandon()
-        index = json.dumps(dict(extra, partitions=self.partitions), sort_keys=True).encode()
+        files = {"files": self.file_sets} if self.file_sets else {}
+        index = json.dumps(dict(extra, partitions=self.partitions, **files), sort_keys=True).encode()
         at = self.out.tell()
         self.out.write(index + TRAILER.pack(at, len(index), hashlib.sha256(index).digest(), END_MAGIC))
         self.out.flush()
@@ -212,7 +235,9 @@ class Reader:
             self.index = json.loads(raw)
         except (OSError, ValueError, struct.error) as exc:
             raise J5bError("{} can't be read: {}".format(self.path.name, exc)) from exc
+        self.index_at = at
         self.partitions = {item["name"]: item for item in self.index["partitions"]}
+        self.file_sets = {item["partition"]: item for item in self.index.get("files", ())}
 
     def _entry(self, name):
         if name not in self.partitions:
@@ -308,6 +333,31 @@ class Reader:
             if at + size >= end:
                 break
         return bytes(out)
+
+    def file_chunks(self, entry):
+        """A saved file's bytes, at most 1 MiB at a time; raises J5bError at the end if they don't match its SHA-256."""
+        at, size, digest = entry["at"], entry["size"], hashlib.sha256()
+        if at < self.data_start or at + size > self.index_at:
+            raise J5bError("{} is damaged: {} points outside the file.".format(self.path.name, entry["path"]))
+        with self.path.open("rb") as stream:
+            stream.seek(at)
+            for offset in range(0, size, MAX_DATA):
+                chunk = stream.read(min(MAX_DATA, size - offset))
+                digest.update(chunk)
+                yield chunk
+        if digest.hexdigest() != entry["sha256"]:
+            raise J5bError("{} is damaged: {} doesn't match its SHA-256.".format(self.path.name, entry["path"]))
+
+    def verify_files(self, partition):
+        """True when every file of the partition's file set matches its SHA-256."""
+        try:
+            for entry in self.file_sets[partition]["entries"]:
+                if entry["type"] == "file":
+                    for _ in self.file_chunks(entry):
+                        pass
+            return True
+        except J5bError:
+            return False
 
     def source(self, name):
         """An object with read(offset, length), like jibo_bench.FileSource."""

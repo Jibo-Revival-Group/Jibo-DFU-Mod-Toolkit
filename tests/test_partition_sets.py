@@ -198,6 +198,33 @@ class PartitionSetTests(unittest.TestCase):
                 self.assertFalse(path.exists())
                 self.assertTrue(manifest.exists())  # the older backup set beside it is untouched
 
+    def test_a_personal_j5b_is_listed_and_checked_but_restored_only_by_beep(self):
+        import jibo_j5b
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "Some-Robot" / "personal.j5b"
+            writer = jibo_j5b.Writer(path, {"device_tag": TAG, "layout": []})
+            writer.begin("var", 4096)("data", 0, b"v" * 4096)
+            writer.end()
+            writer.begin_files("skills", ["/mfg"])
+            writer.add_file({"path": "/mfg", "type": "dir", "mode": 0o755, "uid": 0, "gid": 0, "mtime": 1, "size": 0})
+            writer.add_file({"path": "/mfg/c.json", "type": "file", "mode": 0o644, "uid": 0, "gid": 0, "mtime": 1,
+                             "size": 6}, [b"cal-ok"])
+            writer.finish()
+            with patch.object(j, "BACKUP_ROOT", root):
+                entry = next(e for e in j.saved_backups() if e["layout"] == "j5b")
+            self.assertEqual((entry["personal"], entry["state"]), (True, "complete"))
+            self.assertEqual([r["name"] for r in j.check_backup_set_files(path)["partitions"]], ["var", "skills files"])
+            self.assertTrue(j.check_backup_set_files(path)["all_match"])
+            raw = bytearray(path.read_bytes())
+            raw[raw.index(b"cal-ok")] ^= 1
+            path.write_bytes(bytes(raw))
+            self.assertFalse(j.check_backup_set_files(path)["all_match"])
+            with patch.object(j, "run_with_progress") as never:
+                with self.assertRaisesRegex(j.DfuError, "personal backup.*BEep. No partition was written"):
+                    j.restore_partitions(path, None, "1-1", "dfu-util", root / "op", True)
+            never.assert_not_called()
+
     def _flash(self, root, data, confirm=True, backup_status="backup complete"):
         image = root / "custom.img"
         image.write_bytes(data)
