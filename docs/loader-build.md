@@ -86,6 +86,24 @@ SHA-256 `c1dda8eb96532e0adbadf7ba8455539eaf354212ab3d4cbe13c15385a2d58270`; the 
 the candidate (copy it over those and update the pins) only after the hardware checks in
 block-write.md and fast-read.md, ideally rebuilt with the pinned GCC 4.9.3 toolchain first.
 
+## WinUSB candidates (GCC 15, never run on a robot)
+
+`--winusb-candidate` applies `firmware/winusb.patch` last, on any stack: Microsoft OS 2.0 descriptors so
+Windows binds WinUSB to the loader by itself ([winusb.md](../firmware/winusb.md)). Two candidates, both
+built with the GCC 15 method above, entry payloads rebuilt with arm-none-eabi-gcc 14:
+
+- `assets/winusb-candidate/`: the shipping stack plus WinUSB only (`--file-level-candidate
+  --dfu-queue-candidate --winusb-candidate`), the smallest change for Windows users. 419,472 bytes padded
+  (raw 419,469), SHA-256 `8abfe9c6ab17a34ec2207a2ac0e46fd2761c1a6575e214d1b5080fbe5d4f849d`
+  (the same method without WinUSB gives 415,264 bytes; most of the difference is the 4 KiB-aligned
+  secure section moving). `dfu_stage2.bin` 10,008 bytes, `e01183677f596b6c…`.
+- `assets/winusb-fast-read-candidate/`: block mailbox, fast read and WinUSB (`... --block-rpc-candidate
+  --fast-read-candidate --winusb-candidate`). 424,432 bytes padded (raw 424,421), SHA-256
+  `783a89a3a78be69e60b96e9c1e04dd964da6ecc4c778dbc88a5176e338f93f04`. `dfu_stage2.bin` 10,008 bytes,
+  `ddaf7a22cfba07e6…`.
+
+As with the block-mailbox candidate, `assets/loader.bin` and its pins are unchanged.
+
 The script enables the file RPC and eMMC-CID USB serial, then checks that the file RPC object was compiled. Its protocol and supported ext4 layouts are described in [the file-level protocol](../firmware/file-level-protocol.md).
 
 The ShofEL entry helper checks the loader's exact size and SHA-256 before transferring it. Build the matching helper with:

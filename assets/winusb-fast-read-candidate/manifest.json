@@ -1,0 +1,9 @@
+{
+ "kind": "experimental-file-rpc-loader",
+ "source_commit": "bca770a + firmware/block-rpc.patch + firmware/fast-read.patch + firmware/winusb.patch (branch winusb); scripts/build_loader.py --file-level-candidate --dfu-queue-candidate --block-rpc-candidate --fast-read-candidate --winusb-candidate",
+ "size_bytes": 424432,
+ "sha256": "783a89a3a78be69e60b96e9c1e04dd964da6ecc4c778dbc88a5176e338f93f04",
+ "toolchain": "arm-linux-gnueabihf-gcc 15.2.0 (Ubuntu), dtc 1.7.2; NOT the pinned Buildroot 2015.11 GCC 4.9.3",
+ "hardware_tested": false,
+ "hardware_test": "None. Never booted on a robot."
+}

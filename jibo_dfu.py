@@ -133,10 +133,10 @@ def select_device(found, port=None):
     return selected[0] if selected else None
 
 
-def run(argv, timeout=30):
+def run(argv, timeout=30, env=None):
     try:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                                env=_runtime_env())
+                                env=dict(_runtime_env(), **(env or {})))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise DfuError(str(exc)) from exc
     if result.returncode:
@@ -2957,8 +2957,9 @@ def flash_update(package_path, var_policy=flash_policy.KEEP, port=None, dfu_util
         _private_write(record_path, record)
         try:
             # Without -a, dfu-util sees one DFU interface per alternate and refuses to detach.
+            # WinUSB can't signal a USB reset, which the loader waits for to reboot; UsbDk can.
             run([dfu_util, "-d", "0955:701a", "--path", port, "-a", MARKER, "-e", "-R"],
-                timeout=60)
+                timeout=60, env={"JIBO_USB_BACKEND": "usbdk"})
             record["status"] = "verified; reset requested" if verify_readback else "transferred; reset requested"
         except DfuError as exc:
             record["status"] = "verified; reset not confirmed" if verify_readback else "transferred; reset not confirmed"

@@ -1,0 +1,241 @@
+diff --git a/drivers/usb/gadget/Makefile b/drivers/usb/gadget/Makefile
+index d35802c..29b093a 100644
+--- a/drivers/usb/gadget/Makefile
++++ b/drivers/usb/gadget/Makefile
+@@ -17,6 +17,7 @@ obj-$(CONFIG_USB_GADGET_DWC2_OTG) += dwc2_udc_otg.o
+ obj-$(CONFIG_USB_GADGET_DWC2_OTG_PHY) += dwc2_udc_otg_phy.o
+ obj-$(CONFIG_USB_GADGET_FOTG210) += fotg210.o
+ obj-$(CONFIG_CI_UDC)	+= ci_udc.o
++obj-$(CONFIG_USB_GADGET_DOWNLOAD) += jibo_winusb.o
+ obj-$(CONFIG_USB_GADGET_DOWNLOAD) += g_dnl.o
+ obj-$(CONFIG_USB_FUNCTION_THOR) += f_thor.o
+ obj-$(CONFIG_USB_FUNCTION_DFU) += f_dfu.o
+diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
+index 36846d9..d97dc48 100644
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -10,6 +10,7 @@
+ 
+ #include <linux/bitops.h>
+ #include <linux/usb/composite.h>
++#include <jibo_winusb.h>
+ 
+ #ifdef CONFIG_JIBO_DFU_QUEUE
+ /* Holds one DFU block; DFU_USB_BUFSIZ must match. */
+@@ -727,6 +728,15 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 	gadget->ep0->driver_data = cdev;
+ 	standard = (ctrl->bRequestType & USB_TYPE_MASK)
+ 						== USB_TYPE_STANDARD;
++	if (ctrl->bRequestType == (USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE) &&
++	    ctrl->bRequest == JIBO_WINUSB_VENDOR_CODE &&
++	    w_index == JIBO_WINUSB_DESCRIPTOR_INDEX && !list_empty(&cdev->configs)) {
++		/* Windows asks before SET_CONFIGURATION, so count the first config's interfaces. */
++		c = list_first_entry(&cdev->configs, struct usb_configuration, list);
++		value = jibo_winusb_descriptor_set(req->buf, c->next_interface_id);
++		value = min(w_length, (u16) value);
++		goto respond;
++	}
+ 	if (!standard)
+ 		goto unknown;
+ 
+@@ -769,12 +779,12 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 				value = min(w_length, (u16) value);
+ 			break;
+ 		case USB_DT_BOS:
+-			/*
+-			 * The USB compliance test (USB 2.0 Command Verifier)
+-			 * issues this request. We should not run into the
+-			 * default path here. But return for now until
+-			 * the superspeed support is added.
+-			 */
++			/* bcdUSB 0x0201: Windows reads this to find the MS OS 2.0 set. */
++			if (list_empty(&cdev->configs))
++				break;
++			c = list_first_entry(&cdev->configs, struct usb_configuration, list);
++			value = jibo_winusb_bos(req->buf, c->next_interface_id);
++			value = min(w_length, (u16) value);
+ 			break;
+ 		default:
+ 			goto unknown;
+@@ -899,6 +909,7 @@ unknown:
+ 		goto done;
+ 	}
+ 
++respond:
+ 	/* respond with data transfer before status phase? */
+ 	if (value >= 0) {
+ 		req->length = value;
+diff --git a/drivers/usb/gadget/g_dnl.c b/drivers/usb/gadget/g_dnl.c
+index 4129fd9..2a5f43c 100644
+--- a/drivers/usb/gadget/g_dnl.c
++++ b/drivers/usb/gadget/g_dnl.c
+@@ -57,7 +57,7 @@ static struct usb_device_descriptor device_desc = {
+ 	.bLength = sizeof device_desc,
+ 	.bDescriptorType = USB_DT_DEVICE,
+ 
+-	.bcdUSB = __constant_cpu_to_le16(0x0200),
++	.bcdUSB = __constant_cpu_to_le16(0x0201),	/* has a BOS: MS OS 2.0 descriptors */
+ 	.bDeviceClass = USB_CLASS_PER_INTERFACE,
+ 	.bDeviceSubClass = 0, /*0x02:CDC-modem , 0x00:CDC-serial*/
+ 
+@@ -197,8 +197,9 @@ static int g_dnl_get_bcd_device_number(struct usb_composite_dev *cdev)
+ 	int gcnum;
+ 
+ 	gcnum = usb_gadget_controller_number(gadget);
++	/* 0x1221, not 0x0221: Windows caches per VID/PID/bcdDevice that the old loader had no MS OS descriptors. */
+ 	if (gcnum > 0)
+-		gcnum += 0x200;
++		gcnum += 0x1200;
+ 
+ 	return g_dnl_get_board_bcd_device_number(gcnum);
+ }
+diff --git a/drivers/usb/gadget/jibo_winusb.c b/drivers/usb/gadget/jibo_winusb.c
+new file mode 100644
+index 0000000..1b9c918
+--- /dev/null
++++ b/drivers/usb/gadget/jibo_winusb.c
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Microsoft OS 2.0 descriptors for the Jibo RAM DFU loader: a BOS platform
++ * capability pointing at a descriptor set that gives each interface the
++ * compatible ID WINUSB and a fixed DeviceInterfaceGUIDs registry property.
++ */
++#include <jibo_winusb.h>
++
++#define WINDOWS_8_1	0x06030000
++
++/* {8608ec8f-5483-4a68-9455-943be278c1dd}, UTF-16LE with the REG_MULTI_SZ double NUL */
++static const char guid[] = "{8608ec8f-5483-4a68-9455-943be278c1dd}";
++static const char name[] = "DeviceInterfaceGUIDs";
++
++#define NAME_BYTES	(2 * sizeof(name))		/* 42: with its NUL */
++#define GUID_BYTES	(2 * (sizeof(guid) + 1))	/* 80: NUL + list NUL */
++#define COMPATIBLE_ID	20
++#define PROPERTY	(10 + NAME_BYTES + GUID_BYTES)	/* 132 */
++#define FEATURES	(COMPATIBLE_ID + PROPERTY)
++#define SET_HEADER	10
++#define SUBSET_HEADER	8
++
++static u8 *le16(u8 *p, unsigned value)
++{
++	p[0] = value;
++	p[1] = value >> 8;
++	return p + 2;
++}
++
++static u8 *le32(u8 *p, unsigned value)
++{
++	return le16(le16(p, value), value >> 16);
++}
++
++static u8 *utf16(u8 *p, const char *s, unsigned bytes)
++{
++	unsigned i;
++
++	for (i = 0; i < bytes / 2; i++)
++		p = le16(p, i < strlen(s) ? (u8)s[i] : 0);
++	return p;
++}
++
++/* One interface gives a plain device-level set; more get a subset each. */
++static unsigned set_length(unsigned interfaces)
++{
++	if (interfaces <= 1)
++		return SET_HEADER + FEATURES;
++	return SET_HEADER + SUBSET_HEADER + interfaces * (SUBSET_HEADER + FEATURES);
++}
++
++static u8 *features(u8 *p)
++{
++	p = le16(p, COMPATIBLE_ID);
++	p = le16(p, 0x03);			/* MS_OS_20_FEATURE_COMPATBLE_ID */
++	memcpy(p, "WINUSB\0\0", 8);
++	memset(p + 8, 0, 8);			/* no sub-compatible ID */
++	p += 16;
++	p = le16(p, PROPERTY);
++	p = le16(p, 0x04);			/* MS_OS_20_FEATURE_REG_PROPERTY */
++	p = le16(p, 7);				/* REG_MULTI_SZ */
++	p = le16(p, NAME_BYTES);
++	p = utf16(p, name, NAME_BYTES);
++	p = le16(p, GUID_BYTES);
++	return utf16(p, guid, GUID_BYTES);
++}
++
++int jibo_winusb_descriptor_set(u8 *buf, unsigned interfaces)
++{
++	unsigned i, total = set_length(interfaces);
++	u8 *p = buf;
++
++	p = le16(p, SET_HEADER);
++	p = le16(p, 0x00);			/* MS_OS_20_SET_HEADER_DESCRIPTOR */
++	p = le32(p, WINDOWS_8_1);
++	p = le16(p, total);
++	if (interfaces <= 1)
++		return features(p) - buf;
++	p = le16(p, SUBSET_HEADER);
++	p = le16(p, 0x01);			/* MS_OS_20_SUBSET_HEADER_CONFIGURATION */
++	*p++ = 0;				/* configuration index, not bConfigurationValue */
++	*p++ = 0;
++	p = le16(p, total - SET_HEADER);
++	for (i = 0; i < interfaces; i++) {
++		p = le16(p, SUBSET_HEADER);
++		p = le16(p, 0x02);		/* MS_OS_20_SUBSET_HEADER_FUNCTION */
++		*p++ = i;			/* bFirstInterface */
++		*p++ = 0;
++		p = le16(p, SUBSET_HEADER + FEATURES);
++		p = features(p);
++	}
++	return p - buf;
++}
++
++int jibo_winusb_bos(u8 *buf, unsigned interfaces)
++{
++	/* MS_OS_20_Platform_Capability_ID {D8DD60DF-4589-4CC7-9CD2-659D9E648A9F} */
++	static const u8 platform[16] = {
++		0xdf, 0x60, 0xdd, 0xd8, 0x89, 0x45, 0xc7, 0x4c,
++		0x9c, 0xd2, 0x65, 0x9d, 0x9e, 0x64, 0x8a, 0x9f,
++	};
++	u8 *p = buf;
++
++	*p++ = 5;				/* BOS header */
++	*p++ = 0x0f;				/* USB_DT_BOS */
++	p = le16(p, 5 + 28);
++	*p++ = 1;				/* bNumDeviceCaps */
++	*p++ = 28;
++	*p++ = 0x10;				/* USB_DT_DEVICE_CAPABILITY */
++	*p++ = 0x05;				/* PLATFORM */
++	*p++ = 0;
++	memcpy(p, platform, sizeof(platform));
++	p += sizeof(platform);
++	p = le32(p, WINDOWS_8_1);
++	p = le16(p, set_length(interfaces));
++	*p++ = JIBO_WINUSB_VENDOR_CODE;
++	*p++ = 0;				/* no alternate enumeration */
++	return p - buf;
++}
+diff --git a/include/jibo_winusb.h b/include/jibo_winusb.h
+new file mode 100644
+index 0000000..955c267
+--- /dev/null
++++ b/include/jibo_winusb.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __JIBO_WINUSB_H
++#define __JIBO_WINUSB_H
++
++#include <common.h>
++
++/*
++ * Microsoft OS 2.0 descriptors, so Windows 8.1 and later bind the built-in
++ * WinUSB driver to every interface without an INF. Layout and the wire
++ * format: firmware/winusb.md in the Jibo DFU toolkit.
++ */
++#define JIBO_WINUSB_VENDOR_CODE	0x4a	/* bMS_VendorCode, 'J' */
++#define JIBO_WINUSB_DESCRIPTOR_INDEX	7	/* MS_OS_20_DESCRIPTOR_INDEX */
++
++/* Both write into buf (at least 512 bytes) and return the length. */
++int jibo_winusb_bos(u8 *buf, unsigned interfaces);
++int jibo_winusb_descriptor_set(u8 *buf, unsigned interfaces);
++
++#endif

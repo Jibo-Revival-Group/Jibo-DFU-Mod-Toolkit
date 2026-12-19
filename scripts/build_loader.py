@@ -30,6 +30,8 @@ def main():
                         help="include the block mailbox, jibo-block-v1 (needs --dfu-queue-candidate)")
     parser.add_argument("--fast-read-candidate", action="store_true",
                         help="add the read-only bulk stream, jibo-fast-read-v1 (needs --block-rpc-candidate)")
+    parser.add_argument("--winusb-candidate", action="store_true",
+                        help="add Microsoft OS 2.0 descriptors so Windows binds WinUSB by itself")
     args = parser.parse_args()
     if args.dfu_queue_candidate and not args.file_level_candidate:
         parser.error("--dfu-queue-candidate applies on top of --file-level-candidate")
@@ -79,6 +81,9 @@ def main():
     if args.fast_read_candidate:
         subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i",
                         str(ROOT / "firmware/fast-read.patch")], cwd=out, check=True)
+    if args.winusb_candidate:
+        subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i",
+                        str(ROOT / "firmware/winusb.patch")], cwd=out, check=True)
     shutil.copyfile(ROOT / "firmware/jibo_dfu_entry.h", out / "common/jibo_dfu_entry.h")
     env = os.environ.copy()
     env.update(PATH=str(host / "usr/bin") + os.pathsep + env["PATH"],
@@ -117,6 +122,8 @@ def main():
         raise RuntimeError("Candidate build omitted the block-RPC object")
     if args.fast_read_candidate and not (out / "drivers/usb/gadget/f_jibo_fast_read.o").is_file():
         raise RuntimeError("Candidate build omitted the fast-read object")
+    if args.winusb_candidate and not (out / "drivers/usb/gadget/jibo_winusb.o").is_file():
+        raise RuntimeError("Candidate build omitted the WinUSB descriptors")
     print("Built candidate:", out / "u-boot-dtb-tegra.bin")
 
 

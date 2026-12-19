@@ -59,8 +59,8 @@ class _Timeval(ctypes.Structure):
     _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long)]
 
 
-def _load():
-    lib = bounded._load_libusb()
+def _load(usbdk=True):
+    lib = bounded._load_libusb(usbdk)
     try:
         for name, restype, argtypes in (
                 ("libusb_get_configuration", ctypes.c_int,
@@ -82,7 +82,6 @@ class LibusbDevice:
     """One Jibo DFU device, found by its bus-port path, with queued control transfers."""
 
     def __init__(self, port, lib=None):
-        self.lib = lib if lib is not None else _load()
         self.context = ctypes.c_void_p()
         self.handle = bounded._HandleP()
         self._transfers = {}    # urb address -> libusb transfer
@@ -91,21 +90,30 @@ class LibusbDevice:
         self._completed = collections.deque()
         self._retained = []
         self._callback = _Callback(self._complete)
+        backends = (True,) if lib is not None else bounded.dfu_backends()
+        for attempt, usbdk in enumerate(backends, 1):
+            self.lib = lib if lib is not None else _load(usbdk)
+            self.winusb = not usbdk     # WinUSB refuses control transfers over 4 KiB
+            try:
+                self._open(port)
+                return
+            except BaseException as exc:
+                self.close()
+                if attempt == len(backends) or not isinstance(exc, Exception):
+                    raise
+
+    def _open(self, port):
         self._check(self.lib.libusb_init(ctypes.byref(self.context)), "Could not initialize libusb")
         device_list = ctypes.POINTER(bounded._DeviceP)()
         try:
-            try:
-                count = self.lib.libusb_get_device_list(self.context, ctypes.byref(device_list))
-                self._check(count, "Could not list USB devices")
-                device = bounded._find_device(self.lib, device_list, count, port)
-                self._check(self.lib.libusb_open(device, ctypes.byref(self.handle)),
-                            "Could not open Jibo DFU device on port {}".format(port))
-            finally:
-                if device_list:
-                    self.lib.libusb_free_device_list(device_list, 1)
-        except BaseException:
-            self.close()
-            raise
+            count = self.lib.libusb_get_device_list(self.context, ctypes.byref(device_list))
+            self._check(count, "Could not list USB devices")
+            device = bounded._find_device(self.lib, device_list, count, port, self.winusb)
+            self._check(self.lib.libusb_open(device, ctypes.byref(self.handle)),
+                        "Could not open Jibo DFU device on port {}".format(port))
+        finally:
+            if device_list:
+                self.lib.libusb_free_device_list(device_list, 1)
 
     def _check(self, rc, label, allowed=()):
         if rc < 0 and rc not in allowed:
@@ -242,6 +250,12 @@ class Session(pipeline._Session):
         except BaseException:
             device.close()
             raise
+
+    def block_size(self, requested=None):
+        # libusb's WinUSB backend refuses control transfers over 4 KiB; queue loaders take smaller blocks.
+        if requested is None and getattr(self.device, "winusb", False) and self.transfer_size > 4096:
+            requested = 4096
+        return super().block_size(requested)
 
 
 def run_dfu_util(dfu_util, args, reason):

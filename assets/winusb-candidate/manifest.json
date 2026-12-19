@@ -1,0 +1,9 @@
+{
+ "kind": "experimental-file-rpc-loader",
+ "source_commit": "bca770a + shipping loader patches + firmware/winusb.patch (branch winusb); scripts/build_loader.py --file-level-candidate --dfu-queue-candidate --winusb-candidate",
+ "size_bytes": 419472,
+ "sha256": "8abfe9c6ab17a34ec2207a2ac0e46fd2761c1a6575e214d1b5080fbe5d4f849d",
+ "toolchain": "arm-linux-gnueabihf-gcc 15.2.0 (Ubuntu), dtc 1.7.2; NOT the pinned Buildroot 2015.11 GCC 4.9.3",
+ "hardware_tested": false,
+ "hardware_test": "None. Never booted on a robot."
+}

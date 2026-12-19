@@ -116,7 +116,19 @@ class _ConfigDescriptor(ctypes.Structure):
 _ConfigDescriptorP = ctypes.POINTER(_ConfigDescriptor)
 
 
-def _load_libusb():
+def dfu_backends():
+    """Which libusb to try, in order, for opening Jibo in DFU: True means UsbDk.
+
+    Windows: the WinUSB loader binds WinUSB by itself, so libusb's default (WinUSB) backend comes
+    first; a loader without MS OS 2.0 descriptors has no driver, which only UsbDk can open.
+    JIBO_USB_BACKEND=usbdk skips WinUSB. RCM listing and ShofEL always use UsbDk.
+    """
+    if sys.platform != "win32" or os.environ.get("JIBO_USB_BACKEND") == "usbdk":
+        return (True,)
+    return (False, True)
+
+
+def _load_libusb(usbdk=True):
     override = os.environ.get("JIBO_LIBUSB")
     candidates = [override] if override else [ctypes.util.find_library("usb-1.0")]
     if not override and sys.platform == "darwin":
@@ -139,7 +151,7 @@ def _load_libusb():
 
     lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
     lib.libusb_init.restype = ctypes.c_int
-    if sys.platform == "win32":
+    if sys.platform == "win32" and usbdk:
         # Windows: use the signed UsbDk driver so no per-device driver install is needed.
         raw_init = lib.libusb_init
         def init_with_usbdk(reference):
@@ -268,7 +280,7 @@ def _verify_sysfs_device(port, sysfs_root):
         raise BoundedDfuError("Sysfs port " + str(port) + " is not Jibo DFU (0955:701a).")
 
 
-def _find_device(lib, device_list, count, port):
+def _find_device(lib, device_list, count, port, winusb=False):
     wanted_bus, wanted_ports = _parse_port(port)
     matches = []
     for index in range(count):
@@ -280,11 +292,16 @@ def _find_device(lib, device_list, count, port):
         bus = int(lib.libusb_get_bus_number(device))
         port_numbers = (ctypes.c_uint8 * 8)()
         ports_count = int(lib.libusb_get_port_numbers(device, port_numbers, len(port_numbers)))
-        if ports_count >= 0 and bus == wanted_bus and tuple(port_numbers[:ports_count]) == wanted_ports:
+        if winusb:
+            # The port came from UsbDk's listing (filter ID-hub port); WinUSB numbers buses
+            # differently, so only the hub port number is comparable.
+            if ports_count >= 1 and port_numbers[ports_count - 1] == wanted_ports[-1]:
+                matches.append(device)
+        elif ports_count >= 0 and bus == wanted_bus and tuple(port_numbers[:ports_count]) == wanted_ports:
             matches.append(device)
     if len(matches) != 1:
         if not matches:
-            raise BoundedDfuError("No Jibo DFU device was found on USB port " + str(port) + ".")
+            raise _NotOpened("No Jibo DFU device was found on USB port " + str(port) + ".")
         raise BoundedDfuError("More than one Jibo DFU device matched USB port " + str(port) + ".")
     return matches[0]
 
@@ -425,17 +442,30 @@ def _upload_bounded(lib, handle, interface, transfer_size, max_bytes=MAX_UPLOAD_
     return bytes(result)
 
 
+class _NotOpened(BoundedDfuError):
+    """libusb could not find or open Jibo; on Windows the next backend may."""
+
+
 def read_dfu_alt_prefix(port, alternate=DEFAULT_ALT_NAME, *, sysfs_root="/sys/bus/usb/devices",
                         libusb=None):
     """Read the complete GPT marker into memory without sending DFU_DNLOAD."""
     if alternate != DEFAULT_ALT_NAME:
         raise BoundedDfuError("The bounded GPT helper only permits the read-only Jibo marker.")
-    if libusb is None:
-        libusb = _load_libusb()
     _parse_port(port)
     if sys.platform.startswith("linux"):
         _verify_sysfs_device(port, sysfs_root)
+    if libusb is not None:
+        return _read_marker(libusb, port, alternate)
+    backends = dfu_backends()
+    for attempt, usbdk in enumerate(backends, 1):
+        try:
+            return _read_marker(_load_libusb(usbdk), port, alternate, winusb=not usbdk)
+        except _NotOpened:
+            if attempt == len(backends):
+                raise
 
+
+def _read_marker(libusb, port, alternate, winusb=False):
     context = ctypes.c_void_p()
     rc = libusb.libusb_init(ctypes.byref(context))
     _check_rc(libusb, rc, "Could not initialize libusb")
@@ -447,9 +477,10 @@ def read_dfu_alt_prefix(port, alternate=DEFAULT_ALT_NAME, *, sysfs_root="/sys/bu
         count = libusb.libusb_get_device_list(context, ctypes.byref(device_list))
         if count < 0:
             raise BoundedDfuError("Could not list USB devices: " + _error_text(libusb, int(count)))
-        device = _find_device(libusb, device_list, count, port)
+        device = _find_device(libusb, device_list, count, port, winusb)
         rc = libusb.libusb_open(device, ctypes.byref(handle))
-        _check_rc(libusb, rc, "Could not open Jibo DFU device on port " + str(port))
+        if rc < 0:
+            raise _NotOpened("Could not open Jibo DFU device on port " + str(port) + ": " + _error_text(libusb, rc))
         interface_number, alternate_setting = _interface_alt(libusb, device, handle, alternate)
         rc = libusb.libusb_claim_interface(handle, interface_number)
         _check_rc(libusb, rc, "Could not claim the selected DFU interface")
