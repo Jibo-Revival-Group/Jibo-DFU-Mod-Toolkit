@@ -26,8 +26,9 @@ WRITE_PARTITIONS = jibo_block_rpc.PARTITIONS
 BLOCK = 512
 CHUNK = 128 * 1024
 DEPTH = 4                         # bulk IN transfers in flight
+WRITE_UNITS = 8                   # write chunks of 8 read chunks (1 MiB): one eMMC write each (loader max 16)
 MAX_STALE = 16                    # leftover chunks of an abandoned stream skipped before ours starts
-REQUEST = struct.Struct("<8sII16sQQ16x")
+REQUEST = struct.Struct("<8sII16sQQB15x")
 HEADER = struct.Struct("<4sBBxxIIQ32s8x")
 REQUEST_MAGIC, HEADER_MAGIC = b"JIBOFR1\0", b"JFR1"
 WRITE_REQUEST_MAGIC, WRITE_HEADER_MAGIC = b"JIBOFW1\0", b"JFW1"
@@ -80,8 +81,9 @@ def _interface(descriptors):
     return tuple(found) if found and found[1] and found[2] else None
 
 
-def request(name, start_block, count, tag, magic=REQUEST_MAGIC):
-    return REQUEST.pack(magic, tag, 0, name.encode("ascii"), start_block, count)
+def request(name, start_block, count, tag, magic=REQUEST_MAGIC, units=0):
+    """units: a write's chunk size in read chunks (0 = one)."""
+    return REQUEST.pack(magic, tag, 0, name.encode("ascii"), start_block, count, units)
 
 
 def _open(port, run):
@@ -241,7 +243,7 @@ class _Stream:
     def write(self, name, start_block, count, source, progress):
         tag = secrets.randbits(32)
         try:
-            self._submit(self.ep_out, request(name, start_block, count, tag, WRITE_REQUEST_MAGIC))
+            self._submit(self.ep_out, request(name, start_block, count, tag, WRITE_REQUEST_MAGIC, WRITE_UNITS))
             _urb, status, _data = self._next()
             if status:
                 raise FastReadError("Jibo didn't take the fast-write request (USB status {}).".format(status))
@@ -255,18 +257,19 @@ class _Stream:
         if fields[1] != READY:
             raise FastReadUnavailable("The loader didn't accept the fast write.")
         digest, offset, end = hashlib.sha256(), start_block * BLOCK, (start_block + count) * BLOCK
+        size = (WRITE_UNITS or 1) * CHUNK  # 0 = one read chunk, as the loader takes it
         sent = collections.deque()  # byte offsets reached as each in-flight chunk completes
         free = []  # completed chunk transfers, reused so memory stays at DEPTH chunks, not the whole write
         try:
             while offset < end or self.pending:
                 if offset < end and len(self.pending) < DEPTH:
-                    data = source.read(min(CHUNK, end - offset))
-                    if len(data) != min(CHUNK, end - offset) or len(data) % BLOCK:
+                    data = source.read(min(size, end - offset))
+                    if len(data) != min(size, end - offset) or len(data) % BLOCK:
                         raise FastReadError("The source ended before the write did.")
                     digest.update(data)
                     # Every chunk is a full-size transfer, so the loader's requests never end early.
                     chunk = HEADER.pack(WRITE_HEADER_MAGIC, DATA, 0, tag, len(data), offset, bytes(32))
-                    payload = chunk + data + bytes(CHUNK - len(data))
+                    payload = chunk + data + bytes(size - len(data))
                     if free:
                         urb = free.pop()
                         ctypes.memmove(urb.buffer, payload, len(payload))

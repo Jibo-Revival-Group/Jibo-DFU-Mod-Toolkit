@@ -1,9 +1,9 @@
 {
  "kind": "experimental-file-rpc-loader",
- "source_commit": "bca770a + firmware/block-rpc.patch + firmware/fast-read.patch (recovery served, bulk writes, no 1 ms tegra_mmc wait, reserve_noncached) + firmware/winusb.patch; scripts/build_loader.py --file-level-candidate --dfu-queue-candidate --block-rpc-candidate --fast-read-candidate --winusb-candidate",
+ "source_commit": "bca770a + firmware/block-rpc.patch + firmware/fast-read.patch (recovery served, bulk writes of up to 16 x 128 KiB per eMMC write into static 2 MiB buffers, no 1 ms tegra_mmc wait, reserve_noncached) + firmware/winusb.patch; scripts/build_loader.py --file-level-candidate --dfu-queue-candidate --block-rpc-candidate --fast-read-candidate --winusb-candidate",
  "size_bytes": 441504,
- "sha256": "53564bd65a8cdbada92bcc3d75de1959662a27021fe2fd76a1a72a4085fc71f9",
+ "sha256": "f45850261bd9bd86be0e10823f8618255355e269a73e55f28194a31ad3263e16",
  "toolchain": "arm-none-eabi-gcc 4.9.3 20150529 (GNU Tools for ARM Embedded 4.9-2015q3, binutils 2.24), dtc 1.4.1, through a fake Buildroot host dir; the same GCC version as the pinned Buildroot 2015.11 toolchain but not byte-identical to it",
  "hardware_tested": true,
- "hardware_test": "2026-12-20: booted on a Phoenix robot through ShofEL to 0955:701a (bcdDevice 12.21, DFU alts bInterfaceProtocol 2); cand2 on a CPU USB port: fast read 29-30 MiB/s, fast write 17-23 MiB/s, identical rewrites of var/skills verified against a backup."
+ "hardware_test": "2026-12-20: booted on a Phoenix robot through ShofEL to 0955:701a (bcdDevice 12.21, DFU alts bInterfaceProtocol 2); cand4 on a CPU USB port: fast read 29-30 MiB/s, fast write (8 x 128 KiB chunks) 26-28 MiB/s per 128 MiB and 21.8 MiB/s for 1 GiB of skills, identical rewrites verified against a backup."
 }

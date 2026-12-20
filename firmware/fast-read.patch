@@ -64,10 +64,10 @@ index 4bdaf91..816d434 100644
  	if (op == DFU_OP_WRITE && !strncmp(dfu->name, "skills-", 7) &&
 diff --git a/drivers/dfu/jibo_fast_read.c b/drivers/dfu/jibo_fast_read.c
 new file mode 100644
-index 0000000..7dc63be
+index 0000000..08dd369
 --- /dev/null
 +++ b/drivers/dfu/jibo_fast_read.c
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,260 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +/*
 + * Jibo fast read/write: stream a sector range of one allow-listed GPT partition
@@ -151,7 +151,7 @@ index 0000000..7dc63be
 +{
 +	static const u8 magic[8] = { 'J', 'I', 'B', 'O', 'F', 'R', '1', 0 };
 +	static const u8 write_magic[8] = { 'J', 'I', 'B', 'O', 'F', 'W', '1', 0 };
-+	static const u8 zero[16];
++	static const u8 zero[15];
 +	disk_partition_t part;
 +	char label[16];
 +	u64 start, count;
@@ -163,7 +163,8 @@ index 0000000..7dc63be
 +	sha256_starts(&s->sha);
 +	if (request_len != JIBO_FAST_READ_REQUEST ||
 +	    (memcmp(request, magic, 8) && !s->write) ||
-+	    get_unaligned_le32(request + 12) || memcmp(request + 48, zero, 16) ||
++	    get_unaligned_le32(request + 12) || memcmp(request + 49, zero, 15) ||
++	    request[48] > (s->write ? JIBO_FAST_WRITE_UNITS_MAX : 0) ||
 +	    !memchr(request + 16, 0, 16)) {
 +		s->status = JFR_STATUS_BAD_REQUEST;
 +		return;
@@ -188,6 +189,8 @@ index 0000000..7dc63be
 +	s->next = start;
 +	s->end = start + count;
 +	s->ready = s->write;
++	/* Write chunks: request byte 48 read chunks each (0 = one); bigger eMMC writes are faster. */
++	s->wchunk = (request[48] ? request[48] : 1) * (JIBO_FAST_READ_CHUNK / 512);
 +}
 +
 +static void jfr_hash(struct jibo_fast_read *s, u32 max)
@@ -236,12 +239,11 @@ index 0000000..7dc63be
 +	return 1;
 +}
 +
-+static u64 jfr_chunk_sectors(struct jibo_fast_read *s)
++static u64 jfr_chunk_sectors(struct jibo_fast_read *s, u64 max)
 +{
 +	u64 count = s->end - s->next;
 +
-+	return count > JIBO_FAST_READ_CHUNK / 512 ?
-+		JIBO_FAST_READ_CHUNK / 512 : count;
++	return count > max ? max : count;
 +}
 +
 +unsigned int jibo_fast_read_next(struct jibo_fast_read *s, u8 *buf)
@@ -269,7 +271,7 @@ index 0000000..7dc63be
 +		sha256_finish(&s->sha, buf + 24);
 +		s->active = 0;
 +	} else if (!s->status) {
-+		count = jfr_chunk_sectors(s);
++		count = jfr_chunk_sectors(s, JIBO_FAST_READ_CHUNK / 512);
 +		/* This buffer may still hold the previous chunk's unhashed data. */
 +		if (s->pend_len && s->pend >= data &&
 +		    s->pend < data + JIBO_FAST_READ_CHUNK)
@@ -307,10 +309,10 @@ index 0000000..7dc63be
 +
 +	if (!s->active || !s->write || s->status)
 +		return;
-+	count = jfr_chunk_sectors(s);
++	count = jfr_chunk_sectors(s, s->wchunk);
 +	/* Every chunk is a full-size transfer; the header says how much of it to write. */
 +	if (s->ready || s->next == s->end ||
-+	    len != JIBO_FAST_READ_HEADER + JIBO_FAST_READ_CHUNK ||
++	    len != JIBO_FAST_READ_HEADER + s->wchunk * 512 ||
 +	    memcmp(buf, "JFW1", 4) || get_unaligned_le32(buf + 8) != s->tag ||
 +	    get_unaligned_le32(buf + 12) != count * 512 ||
 +	    get_unaligned_le64(buf + 16) != s->next * 512) {
@@ -327,7 +329,7 @@ index 0000000..7dc63be
 +	s->next += count;
 +}
 diff --git a/drivers/mmc/tegra_mmc.c b/drivers/mmc/tegra_mmc.c
-index d2acd66..7d02d79 100644
+index d2acd66..09d3014 100644
 --- a/drivers/mmc/tegra_mmc.c
 +++ b/drivers/mmc/tegra_mmc.c
 @@ -20,6 +20,9 @@
@@ -340,7 +342,18 @@ index d2acd66..7d02d79 100644
  
  DECLARE_GLOBAL_DATA_PTR;
  
-@@ -321,11 +324,22 @@ static int mmc_send_cmd_bounced(struct mmc *mmc, struct mmc_cmd *cmd,
+@@ -265,6 +268,10 @@ static int mmc_send_cmd_bounced(struct mmc *mmc, struct mmc_cmd *cmd,
+ 				if (readl(&host->reg->prnsts)
+ 					& (1 << 20))	/* DAT[0] */
+ 					break;
++#ifdef CONFIG_JIBO_DFU_FAST_READ
++				if (jibo_mmc_wait_hook)
++					jibo_mmc_wait_hook();	/* hash while the card programs */
++#endif
+ 			}
+ 
+ 			if (i == retry) {
+@@ -321,11 +328,22 @@ static int mmc_send_cmd_bounced(struct mmc *mmc, struct mmc_cmd *cmd,
  				       readl(&host->reg->prnsts));
  				return -1;
  			}
@@ -453,10 +466,10 @@ index 87874ef..9939799 100644
  DECLARE_GADGET_BIND_CALLBACK(usb_dnl_dfu, dfu_add);
 diff --git a/drivers/usb/gadget/f_jibo_fast_read.c b/drivers/usb/gadget/f_jibo_fast_read.c
 new file mode 100644
-index 0000000..953e8ce
+index 0000000..855504f
 --- /dev/null
 +++ b/drivers/usb/gadget/f_jibo_fast_read.c
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,352 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +/*
 + * Jibo fast read/write: a vendor-class bulk interface beside DFU in the same
@@ -483,8 +496,13 @@ index 0000000..953e8ce
 +#define JFR_CHUNK_SIZE (JIBO_FAST_READ_HEADER + JIBO_FAST_READ_CHUNK)
 +
 +static u8 jfr_buf[JFR_BUFFERS][JFR_CHUNK_SIZE] __aligned(ARCH_DMA_MINALIGN);
-+static u8 jfr_wbuf[JFR_WRITE_BUFFERS][JFR_CHUNK_SIZE]
-+	__aligned(ARCH_DMA_MINALIGN);
++/*
++ * Write chunks go up to 2 MiB. Static (bss, not in loader.bin): malloc can't hold them, since
++ * dfu_mmc's 32 MiB file buffer and the 1 MiB DFU buffer leave under 4 MiB of the 37 MiB pool.
++ */
++#define JFR_WCHUNK_MAX (JIBO_FAST_READ_HEADER + \
++	JIBO_FAST_WRITE_UNITS_MAX * JIBO_FAST_READ_CHUNK)
++static u8 jfr_wbuf[JFR_WRITE_BUFFERS][JFR_WCHUNK_MAX] __aligned(ARCH_DMA_MINALIGN);
 +static u8 jfr_out_buf[JFR_OUT_SIZE] __aligned(ARCH_DMA_MINALIGN);
 +
 +struct f_jfr {
@@ -611,7 +629,7 @@ index 0000000..953e8ce
 +
 +	if (!s->active || !s->write || s->status || jfr->w_queued >= jfr->w_total)
 +		return 0;
-+	req->length = JFR_CHUNK_SIZE;
++	req->length = JIBO_FAST_READ_HEADER + s->wchunk * 512;
 +	if (usb_ep_queue(jfr->out_ep, req, 0)) {
 +		jibo_fast_write_chunk(s, NULL, 0);	/* fails the stream */
 +		return 0;
@@ -646,8 +664,7 @@ index 0000000..953e8ce
 +			     req->actual);
 +	jfr->w_queued = jfr->w_outstanding = 0;
 +	jfr->w_total = s->write && !s->status ?
-+		(s->end - s->next + JIBO_FAST_READ_CHUNK / 512 - 1) /
-+		(JIBO_FAST_READ_CHUNK / 512) : 0;
++		(s->end - s->next + s->wchunk - 1) / s->wchunk : 0;
 +	for (i = 0; i < JFR_WRITE_BUFFERS; ++i)
 +		jfr_want_chunk(jfr->wout_req[i]);
 +	jfr_want_command();
@@ -820,10 +837,10 @@ index 00bc741..a3b1289 100644
  
 diff --git a/include/jibo_fast_read.h b/include/jibo_fast_read.h
 new file mode 100644
-index 0000000..24ad710
+index 0000000..21075dc
 --- /dev/null
 +++ b/include/jibo_fast_read.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,46 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +#ifndef __JIBO_FAST_READ_H
 +#define __JIBO_FAST_READ_H
@@ -836,6 +853,8 @@ index 0000000..24ad710
 +#define JIBO_FAST_READ_REQUEST 64
 +#define JIBO_FAST_READ_HEADER 64	/* = ARCH_DMA_MINALIGN: data stays DMA-aligned */
 +#define JIBO_FAST_READ_CHUNK (128 * 1024)
++/* A write request may ask for chunks of up to this many read chunks (2 MiB): one eMMC write each. */
++#define JIBO_FAST_WRITE_UNITS_MAX 16
 +
 +struct jibo_fast_read {
 +	struct blk_desc *dev;
@@ -846,6 +865,7 @@ index 0000000..24ad710
 +	u8 active;		/* a chunk (data, error or the end) is still owed */
 +	u8 write;		/* a write stream: its data arrives on bulk OUT */
 +	u8 ready;		/* a write stream still owes its READY chunk */
++	u32 wchunk;		/* sectors per write chunk */
 +	const u8 *pend;		/* data not hashed yet; hashed while eMMC is busy */
 +	u32 pend_len;
 +	u32 emmc_us, hash_us;	/* time in eMMC transfers / hashing outside them */
@@ -857,7 +877,7 @@ index 0000000..24ad710
 +			  const u8 *request, unsigned int request_len);
 +/* Fill buf (HEADER + CHUNK bytes, DMA-aligned) with the next chunk; return its length or 0. */
 +unsigned int jibo_fast_read_next(struct jibo_fast_read *s, u8 *buf);
-+/* Write one received chunk of a write stream (HEADER + CHUNK bytes); a problem sets s->status. */
++/* Write one received chunk of a write stream (HEADER + wchunk sectors); a problem sets s->status. */
 +void jibo_fast_write_chunk(struct jibo_fast_read *s, const u8 *buf,
 +			   unsigned int len);
 +/* Called by the eMMC driver while it waits for a data transfer. */

@@ -144,6 +144,9 @@ stage-2 (`2c5d9cd7…`). It reproduces byte for byte with `--file-level-candidat
 (the only partition of a full backup it lacked; the 437,216-byte `94ba4269…` build before it did not). Booted
 on a robot (read-only). Replaced by cand2 (`firmware/fast-read.patch` as of 3b6772d: no 1 ms tegra_mmc wait, hashing
 during eMMC DMA, bulk writes, `reserve_noncached()`): 441,504 bytes, `53564bd6…`, stage-2 `b184300c…`; on a robot
-(CPU USB port) fast read 29-30 MiB/s, fast write 17-23 MiB/s, identical rewrites verified. `assets/shipping-gcc49-control/` is the shipping stack with the same toolchain
+(CPU USB port) fast read 29-30 MiB/s, fast write 17-23 MiB/s, identical rewrites verified. Replaced by cand4: write chunks of up to 16 x 128 KiB (request byte 48) in three static 2 MiB
+buffers (malloc can't hold them: dfu_mmc's 32 MiB file buffer leaves under 4 MiB of the pool, so cand3's memalign
+failed and the fast interface was missing): 441,504 bytes, `f4585026…`, stage-2 `df6323a9…`; on a robot fast write 26-28
+MiB/s per 128 MiB, 21.8 MiB/s for 1 GiB, identical rewrites verified. `assets/shipping-gcc49-control/` is the shipping stack with the same toolchain
 (432,176 bytes, `b4ab17c9…`, stage-2 `53478890…`), a control that separates toolchain problems from
 patch problems. Neither is byte-identical to a Buildroot build.

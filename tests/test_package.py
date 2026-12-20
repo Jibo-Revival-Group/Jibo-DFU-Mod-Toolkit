@@ -316,7 +316,7 @@ class PackageTests(unittest.TestCase):
     def test_pinned_file_loader_hash(self):
         self.assertEqual(package.PINNED_LOADER_SIZE, 441_504)
         self.assertEqual(package.PINNED_LOADER_SHA256,
-                         "53564bd65a8cdbada92bcc3d75de1959662a27021fe2fd76a1a72a4085fc71f9")
+                         "f45850261bd9bd86be0e10823f8618255355e269a73e55f28194a31ad3263e16")
 
 
 if __name__ == "__main__":

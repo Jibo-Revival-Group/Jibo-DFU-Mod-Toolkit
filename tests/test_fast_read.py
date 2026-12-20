@@ -72,7 +72,8 @@ class Model:
             self.chunks.append(header(fast.ERROR, tag, 0, at, status))
 
         if len(request) != 64 or request[:8] not in (fast.REQUEST_MAGIC, fast.WRITE_REQUEST_MAGIC) or \
-                request[12:16] != bytes(4) or request[48:] != bytes(16) or 0 not in request[16:32]:
+                request[12:16] != bytes(4) or request[49:] != bytes(15) or 0 not in request[16:32] or \
+                request[48] > (16 if write else 0):
             return error(1)
         label = request[16:32].split(b"\0", 1)[0].decode("latin-1")
         start, count = struct.unpack_from("<QQ", request, 32)
@@ -86,7 +87,7 @@ class Model:
             if self.poisoned:
                 return error(8)
             self.writing = {"tag": tag, "base": base, "next": start, "end": start + count,
-                            "digest": hashlib.sha256()}
+                            "digest": hashlib.sha256(), "size": (request[48] or 1) * fast.CHUNK}
             self.chunks.append(header(fast.READY, tag, 0, start * 512))
             return
         digest, sector = hashlib.sha256(), start
@@ -107,9 +108,9 @@ class Model:
         w = self.writing
         if not w:
             return
-        n = min(w["end"] - w["next"], fast.CHUNK // 512)
+        n = min(w["end"] - w["next"], w["size"] // 512)
         fields = fast.HEADER.unpack_from(chunk) if len(chunk) >= 64 else None
-        if len(chunk) != 64 + fast.CHUNK or fields[0] != fast.WRITE_HEADER_MAGIC or fields[3] != w["tag"] or \
+        if len(chunk) != 64 + w["size"] or fields[0] != fast.WRITE_HEADER_MAGIC or fields[3] != w["tag"] or \
                 fields[4] != n * 512 or fields[5] != w["next"] * 512:
             self.writing = None
             return self.chunks.append(header(fast.ERROR, w["tag"], 0, w["next"] * 512, 9))
@@ -129,11 +130,11 @@ class Model:
         return self.chunks.pop(0) if self.chunks else None
 
 
-def write_chunk(tag, offset, data, length=None):
+def write_chunk(tag, offset, data, length=None, size=fast.CHUNK):
     """A write chunk as the host sends it: header, data, zero padding to the full size."""
     head = fast.HEADER.pack(fast.WRITE_HEADER_MAGIC, fast.DATA, 0, tag, len(data) if length is None else length,
                             offset, bytes(32))
-    return head + data + bytes(fast.CHUNK - len(data))
+    return head + data + bytes(size - len(data))
 
 
 class CRunner:
@@ -211,6 +212,7 @@ def vectors():
         ("long", good + b"\0"),
         ("reserved field", good[:12] + b"\1\0\0\0" + good[16:]),
         ("reserved tail", good[:63] + b"\1"),
+        ("read with write units", fast.request("var", 0, 1290, 13, units=2)),
         ("unterminated name", good[:16] + b"varvarvarvarvarv" + good[32:]),
         ("name with suffix", good[:16] + b"var\0x" + bytes(11) + good[32:]),
         ("empty", b""),
@@ -284,16 +286,17 @@ class LoaderCodeMatchesTheModelTests(unittest.TestCase):
         new = bytes((i * 13 + 5) % 256 for i in range(1290 * 512))
         cases = [("whole var", "var", 0, 1290), ("var middle", "var", 100, 700), ("one sector", "var", 1289, 1),
                  ("skills", "skills", 0, 2000)]
-        for label, name, start, count in cases:
-            with self.subTest(label):
+        for (label, name, start, count), units in [(case, units) for case in cases for units in (0, 3)]:
+            with self.subTest(label, units=units):
                 runner, model = self.runner(), Model(make_disk(), TABLE)
-                request = fast.request(name, start, count, 41, fast.WRITE_REQUEST_MAGIC)
+                request = fast.request(name, start, count, 41, fast.WRITE_REQUEST_MAGIC, units)
                 data = (new * 2)[:count * 512]
+                size = (units or 1) * fast.CHUNK
                 got = {}
                 for device in (runner, model):
                     chunks = drain(device, request)
-                    for at in range(0, count * 512, fast.CHUNK):
-                        device.write(write_chunk(41, start * 512 + at, data[at:at + fast.CHUNK]))
+                    for at in range(0, count * 512, size):
+                        device.write(write_chunk(41, start * 512 + at, data[at:at + size], size=size))
                         chunks += drain_more(device)
                     got[device] = chunks
                 self.assertEqual(got[runner], got[model])
@@ -306,6 +309,7 @@ class LoaderCodeMatchesTheModelTests(unittest.TestCase):
     def test_write_requests_and_chunks_that_are_refused(self):
         req = lambda name, start, count: fast.request(name, start, count, 7, fast.WRITE_REQUEST_MAGIC)
         for label, request in [("recovery is read-only", req("recovery", 0, 1)), ("missing", req("rootfsA", 0, 1)),
+                               ("units over 16", fast.request("var", 0, 1, 7, fast.WRITE_REQUEST_MAGIC, 17)),
                                ("past the end", req("var", 1289, 2)), ("boot", req("boot", 0, 1))]:
             with self.subTest(label):
                 self.assertEqual(drain(self.runner(), request), drain(Model(make_disk(), TABLE), request))
@@ -562,16 +566,18 @@ class HostTests(unittest.TestCase):
         return digest, data, seen
 
     def test_write_sends_full_chunks_and_checks_the_sha256(self):
-        for label, loader in (("model", lambda temp: Model(make_disk(), TABLE)),
-                              ("loader code", lambda temp: CRunner(temp, make_disk(), TABLE))):
-            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+        loaders = (("model", lambda temp: Model(make_disk(), TABLE)),
+                   ("loader code", lambda temp: CRunner(temp, make_disk(), TABLE)))
+        for (label, loader), units in [(l, u) for l in loaders for u in (0, fast.WRITE_UNITS)]:
+            with self.subTest(label, units=units), tempfile.TemporaryDirectory() as temp, \
+                    patch.object(fast, "WRITE_UNITS", units):
                 device = loader(temp)
                 lib = FastReadLibusb(device)
                 digest, data, seen = self.write(lib)
                 self.assertEqual(digest, hashlib.sha256(data).hexdigest())
                 self.assertEqual(bytes(device.disk)[200 * 512:1490 * 512], data)
                 self.assertEqual(seen[-1], len(data))
-                self.assertEqual({len(r) for r in lib.requests[1:]}, {64 + fast.CHUNK})
+                self.assertEqual({len(r) for r in lib.requests[1:]}, {64 + (units or 1) * fast.CHUNK})
                 self.assertTrue(lib.idle())
 
     def test_write_failures(self):
