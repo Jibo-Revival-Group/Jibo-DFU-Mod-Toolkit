@@ -5,7 +5,7 @@
   "loader_sha256": "783a89a3a78be69e60b96e9c1e04dd964da6ecc4c778dbc88a5176e338f93f04",
   "files_sha256": {
     "intermezzo.bin": "c1989c4f459d4c1be6906548a4846997ca4f8b9b46dedeaf77e2b25068045bcc",
-    "dfu_stage2.bin": "ddaf7a22cfba07e6bdb9bcff709fc3ca8e9dd9a7e7b422a1c2b3af3b2342d00a"
+    "dfu_stage2.bin": "b8ac0ae672d6f3fac584841067325da8da6e43c91f89ae10fa6f068fb566b651"
   },
-  "toolchain": "arm-none-eabi-gcc 14 (Ubuntu); never run on a robot"
+  "toolchain": "dfu_stage2.bin: the hardware-tested shipping stage-2 binary with only the loader SHA-256 and size (and size-1) constants patched for the new loader"
 }
