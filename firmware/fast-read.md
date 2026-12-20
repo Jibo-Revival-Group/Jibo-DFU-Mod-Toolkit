@@ -21,6 +21,11 @@ unchanged (8-bit SDR, 48 MHz).
   transfer. It now runs in 1 KiB steps from the eMMC driver's DMA wait loop (`jibo_mmc_wait_hook`):
   reads hash the previous chunk while the next one streams in; writes hash the chunk being written.
 - eMMC data at 48 MHz x 8 bit is ~2.7 ms per chunk; USB 2.0 bulk ~3.3 ms, overlapped.
+- Uncached stack (first robot run of the above, 3 MiB/s with ~36 ms per chunk spent hashing): U-Boot
+  2016.05 maps 1 MiB under malloc uncached (`CONFIG_SYS_NONCACHED_MEMORY`, used by tegra-sound) but
+  never reserves it, so gd/FDT/stack sit right below malloc and, for some image sizes, inside it.
+  The 384 KiB of write buffers moved malloc to 12 KiB above a 1 MiB boundary and put the whole
+  stack in uncached memory. The patch backports upstream's `reserve_noncached` in `board_f.c`.
 
 ## Interface
 
