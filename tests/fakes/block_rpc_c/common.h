@@ -7,3 +7,4 @@ typedef uint32_t u32;
 typedef unsigned long long lbaint_t;
 typedef unsigned long ulong;
 typedef uint64_t u64;
+ulong timer_get_us(void);

@@ -1,8 +1,9 @@
-"""The fast read (firmware/fast-read.patch): the loader's C stream code, compiled for the host from the
-patch, against an independent Python model, chunk for chunk; and jibo_fast_read over a fake libusb
-whose device is that model or the C code itself.
+"""The fast read and write (firmware/fast-read.patch): the loader's C stream code, compiled for the host
+from the patch, against an independent Python model, chunk for chunk; and jibo_fast_read over a fake
+libusb whose device is that model or the C code itself.
 cd tests && PYTHONPATH=.. python3 -m unittest test_fast_read"""
 import ctypes
+import io
 import hashlib
 import shutil
 import struct
@@ -46,7 +47,7 @@ class Model:
 
     def __init__(self, disk, table, fail_sector=None):
         self.disk, self.table, self.fail_sector = disk, table, fail_sector
-        self.chunks = []
+        self.chunks, self.writing, self.poisoned = [], None, False
 
     def partition(self, label):
         lba = len(self.disk) // 512
@@ -64,22 +65,30 @@ class Model:
 
     def start(self, request):
         tag = struct.unpack_from("<I", request, 8)[0] if len(request) >= 12 else 0
-        self.chunks = []
+        self.chunks, self.writing = [], None
+        write = request[:8] == fast.WRITE_REQUEST_MAGIC
 
         def error(status, at=0):
             self.chunks.append(header(fast.ERROR, tag, 0, at, status))
 
-        if len(request) != 64 or request[:8] != fast.REQUEST_MAGIC or request[12:16] != bytes(4) or \
-                request[48:] != bytes(16) or 0 not in request[16:32]:
+        if len(request) != 64 or request[:8] not in (fast.REQUEST_MAGIC, fast.WRITE_REQUEST_MAGIC) or \
+                request[12:16] != bytes(4) or request[48:] != bytes(16) or 0 not in request[16:32]:
             return error(1)
         label = request[16:32].split(b"\0", 1)[0].decode("latin-1")
         start, count = struct.unpack_from("<QQ", request, 32)
-        found = self.partition(label) if label in fast.PARTITIONS else None
+        found = self.partition(label) if label in (fast.WRITE_PARTITIONS if write else fast.PARTITIONS) else None
         if not found:
             return error(6)
         base, size = found
         if not count or start >= size or count > size - start:
             return error(2)
+        if write:
+            if self.poisoned:
+                return error(8)
+            self.writing = {"tag": tag, "base": base, "next": start, "end": start + count,
+                            "digest": hashlib.sha256()}
+            self.chunks.append(header(fast.READY, tag, 0, start * 512))
+            return
         digest, sector = hashlib.sha256(), start
         while sector < start + count:
             n = min(start + count - sector, fast.CHUNK // 512)
@@ -94,8 +103,37 @@ class Model:
             sector += n
         self.chunks.append(header(fast.END, tag, 0, sector * 512, sha=digest.digest()))
 
+    def write(self, chunk):
+        w = self.writing
+        if not w:
+            return
+        n = min(w["end"] - w["next"], fast.CHUNK // 512)
+        fields = fast.HEADER.unpack_from(chunk) if len(chunk) >= 64 else None
+        if len(chunk) != 64 + fast.CHUNK or fields[0] != fast.WRITE_HEADER_MAGIC or fields[3] != w["tag"] or \
+                fields[4] != n * 512 or fields[5] != w["next"] * 512:
+            self.writing = None
+            return self.chunks.append(header(fast.ERROR, w["tag"], 0, w["next"] * 512, 9))
+        data = chunk[64:64 + n * 512]
+        w["digest"].update(data)
+        at = w["base"] + w["next"]
+        if self.fail_sector is not None and at <= self.fail_sector < at + n:
+            self.writing, self.poisoned = None, True
+            return self.chunks.append(header(fast.ERROR, w["tag"], 0, w["next"] * 512, 7))
+        self.disk[at * 512:(at + n) * 512] = data
+        w["next"] += n
+        if w["next"] == w["end"]:
+            self.writing = None
+            self.chunks.append(header(fast.END, w["tag"], 0, w["next"] * 512, sha=w["digest"].digest()))
+
     def next(self):
         return self.chunks.pop(0) if self.chunks else None
+
+
+def write_chunk(tag, offset, data, length=None):
+    """A write chunk as the host sends it: header, data, zero padding to the full size."""
+    head = fast.HEADER.pack(fast.WRITE_HEADER_MAGIC, fast.DATA, 0, tag, len(data) if length is None else length,
+                            offset, bytes(32))
+    return head + data + bytes(fast.CHUNK - len(data))
 
 
 class CRunner:
@@ -131,16 +169,25 @@ class CRunner:
                               ctypes.c_ulonglong(NO_FAIL if fail_sector is None else fail_sector))
         for name, start, size in table:
             self.lib.harness_partition(name.encode(), ctypes.c_ulonglong(start), ctypes.c_ulonglong(size))
-        # 64-byte aligned, like the loader's DMA buffers.
-        self.raw = ctypes.create_string_buffer(fast.HEADER.size + fast.CHUNK + 64)
-        self.buffer = ctypes.addressof(self.raw) + (-ctypes.addressof(self.raw)) % 64
+        # 64-byte aligned, like the loader's DMA buffers; two of them, used in turn like the loader's.
+        self.raw = ctypes.create_string_buffer(2 * (fast.HEADER.size + fast.CHUNK) + 64)
+        first = ctypes.addressof(self.raw) + (-ctypes.addressof(self.raw)) % 64
+        self.buffers, self.turn = [first, first + fast.HEADER.size + fast.CHUNK], 0
 
     def start(self, request):
         self.lib.harness_start(request, ctypes.c_uint(len(request)))
 
     def next(self):
-        length = self.lib.harness_next(ctypes.c_void_p(self.buffer))
-        return ctypes.string_at(self.buffer, length) if length else None
+        buffer = self.buffers[self.turn % 2]
+        length = self.lib.harness_next(ctypes.c_void_p(buffer))
+        if not length:
+            return None
+        self.turn += 1
+        return ctypes.string_at(buffer, length)
+
+    def write(self, chunk):
+        buffer = ctypes.create_string_buffer(chunk, len(chunk))
+        self.lib.harness_write(buffer, ctypes.c_uint(len(chunk)))
 
 
 def vectors():
@@ -172,6 +219,10 @@ def vectors():
 
 def drain(loader, request):
     loader.start(request)
+    return drain_more(loader)
+
+
+def drain_more(loader):
     chunks = []
     while True:
         chunk = loader.next()
@@ -229,6 +280,71 @@ class LoaderCodeMatchesTheModelTests(unittest.TestCase):
         self.assertEqual(fast.HEADER.unpack_from(chunks[-1])[1:3], (fast.ERROR, 7))
         self.assertEqual(fast.HEADER.unpack_from(chunks[-1])[5], 512 * 512)
 
+    def test_writes_match_the_model_and_land_on_the_disk(self):
+        new = bytes((i * 13 + 5) % 256 for i in range(1290 * 512))
+        cases = [("whole var", "var", 0, 1290), ("var middle", "var", 100, 700), ("one sector", "var", 1289, 1),
+                 ("skills", "skills", 0, 2000)]
+        for label, name, start, count in cases:
+            with self.subTest(label):
+                runner, model = self.runner(), Model(make_disk(), TABLE)
+                request = fast.request(name, start, count, 41, fast.WRITE_REQUEST_MAGIC)
+                data = (new * 2)[:count * 512]
+                got = {}
+                for device in (runner, model):
+                    chunks = drain(device, request)
+                    for at in range(0, count * 512, fast.CHUNK):
+                        device.write(write_chunk(41, start * 512 + at, data[at:at + fast.CHUNK]))
+                        chunks += drain_more(device)
+                    got[device] = chunks
+                self.assertEqual(got[runner], got[model])
+                self.assertEqual([fast.HEADER.unpack_from(c)[1] for c in got[runner]], [fast.READY, fast.END])
+                self.assertEqual(fast.HEADER.unpack_from(got[runner][-1])[6], hashlib.sha256(data).digest())
+                self.assertEqual(bytes(runner.disk), bytes(model.disk))
+                base = dict((n, s) for n, s, _ in TABLE)[name] + start
+                self.assertEqual(bytes(runner.disk)[base * 512:(base + count) * 512], data)
+
+    def test_write_requests_and_chunks_that_are_refused(self):
+        req = lambda name, start, count: fast.request(name, start, count, 7, fast.WRITE_REQUEST_MAGIC)
+        for label, request in [("recovery is read-only", req("recovery", 0, 1)), ("missing", req("rootfsA", 0, 1)),
+                               ("past the end", req("var", 1289, 2)), ("boot", req("boot", 0, 1))]:
+            with self.subTest(label):
+                self.assertEqual(drain(self.runner(), request), drain(Model(make_disk(), TABLE), request))
+        good = bytes(range(256)) * 512
+        bad_chunks = {
+            "wrong tag": write_chunk(8, 0, good),
+            "wrong offset": write_chunk(7, 512, good),
+            "wrong length": write_chunk(7, 0, good, length=512),
+            "short transfer": write_chunk(7, 0, good)[:-64],
+            "not a chunk": fast.request("var", 0, 1, 7) + bytes(fast.CHUNK),
+        }
+        for label, chunk in bad_chunks.items():
+            with self.subTest(label):
+                runner, model = self.runner(), Model(make_disk(), TABLE)
+                got = []
+                for device in (runner, model):
+                    chunks = drain(device, req("var", 0, 1290))
+                    device.write(chunk)
+                    device.write(write_chunk(7, 0, good))     # ignored: the stream already failed
+                    got.append(chunks + drain_more(device))
+                self.assertEqual(got[0], got[1])
+                self.assertEqual(fast.HEADER.unpack_from(got[0][-1])[1:3], (fast.ERROR, 9))
+                self.assertEqual(bytes(runner.disk), bytes(make_disk()))
+
+    def test_a_failed_write_poisons_later_writes_but_not_reads(self):
+        runner, model = self.runner(fail_sector=200 + 300), Model(make_disk(), TABLE, fail_sector=500)
+        data = bytes(range(256)) * 512
+        for device in (runner, model):
+            device.chunks_seen = drain(device, fast.request("var", 0, 1290, 3, fast.WRITE_REQUEST_MAGIC))
+            for at in range(0, 3 * fast.CHUNK, fast.CHUNK):
+                device.write(write_chunk(3, at, data))
+            device.chunks_seen += drain_more(device)
+            device.chunks_seen += drain(device, fast.request("var", 0, 1, 4, fast.WRITE_REQUEST_MAGIC))
+            device.chunks_seen += drain(device, fast.request("var", 0, 1, 5))
+        self.assertEqual(runner.chunks_seen, model.chunks_seen)
+        kinds = [fast.HEADER.unpack_from(c)[1:3] for c in runner.chunks_seen]
+        self.assertEqual(kinds, [(fast.READY, 0), (fast.ERROR, 7), (fast.ERROR, 8), (fast.DATA, 0), (fast.END, 0)])
+        self.assertEqual(bytes(runner.disk), bytes(model.disk))
+
     def test_a_new_request_replaces_the_stream(self):
         runner = self.runner()
         runner.start(fast.request("var", 0, 1290, 1))
@@ -273,7 +389,7 @@ class FastReadLibusb(FakeLibusb):
             if transfer.endpoint == 0x01:
                 data = ctypes.string_at(transfer.buffer, transfer.length)
                 self.requests.append(data)
-                self.loader.start(data)
+                (self.loader.start if len(data) == 64 else self.loader.write)(data)
                 transfer.status, transfer.actual_length = 0, transfer.length
             else:
                 assert transfer.endpoint == 0x81
@@ -410,7 +526,7 @@ class HostTests(unittest.TestCase):
         with self.assertRaisesRegex(fast.FastReadError, "outside the partition") as caught:
             self.read(FastReadLibusb(Model(make_disk(), TABLE)), count=1291)
         self.assertNotIsInstance(caught.exception, fast.FastReadUnavailable)
-        with self.assertRaisesRegex(fast.FastReadError, "read error"):
+        with self.assertRaisesRegex(fast.FastReadError, "storage reported"):
             self.read(FastReadLibusb(Model(make_disk(), TABLE, fail_sector=800)))
         with self.assertRaises(fast.FastReadUnavailable):
             self.read(FastReadLibusb(Model(make_disk(), TABLE)), name="rootfsA")
@@ -437,6 +553,51 @@ class HostTests(unittest.TestCase):
         self.assertEqual(sink.calls, [])
         with self.assertRaises(ValueError):
             fast.read_partition("1-1", "var", 0, 0, sink)
+
+    def write(self, lib, name="var", start=0, data=None):
+        data = bytes((i * 7 + 3) % 256 for i in range(1290 * 512)) if data is None else data
+        seen = []
+        with patch.object(dfu_libusb, "_load", return_value=lib):
+            digest = fast.write_partition("1-1", name, start, len(data) // 512, io.BytesIO(data), seen.append)
+        return digest, data, seen
+
+    def test_write_sends_full_chunks_and_checks_the_sha256(self):
+        for label, loader in (("model", lambda temp: Model(make_disk(), TABLE)),
+                              ("loader code", lambda temp: CRunner(temp, make_disk(), TABLE))):
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                device = loader(temp)
+                lib = FastReadLibusb(device)
+                digest, data, seen = self.write(lib)
+                self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+                self.assertEqual(bytes(device.disk)[200 * 512:1490 * 512], data)
+                self.assertEqual(seen[-1], len(data))
+                self.assertEqual({len(r) for r in lib.requests[1:]}, {64 + fast.CHUNK})
+                self.assertTrue(lib.idle())
+
+    def test_write_failures(self):
+        old = Model(make_disk(), TABLE)
+        old.start = lambda request, start=old.start: start(b"JIBOXX1\0" + request[8:])  # a loader without writes
+        for label, lib in {"old loader": FastReadLibusb(old),
+                           "recovery": None,
+                           "no interface": FastReadLibusb(Model(make_disk(), TABLE), with_fast_read=False)}.items():
+            with self.subTest(label), self.assertRaises(fast.FastReadUnavailable):
+                if lib is None:
+                    fast.write_partition("1-1", "recovery", 0, 1, io.BytesIO(bytes(512)))
+                else:
+                    self.write(lib)
+        with self.assertRaisesRegex(fast.FastReadError, "write error") as caught:
+            self.write(FastReadLibusb(Model(make_disk(), TABLE, fail_sector=800)))
+        self.assertNotIsInstance(caught.exception, fast.FastReadUnavailable)
+        with self.assertRaisesRegex(fast.FastReadError, "source ended"):
+            with patch.object(dfu_libusb, "_load", return_value=FastReadLibusb(Model(make_disk(), TABLE))):
+                fast.write_partition("1-1", "var", 0, 10, io.BytesIO(bytes(512)))
+
+        def corrupt_end(index, chunk):
+            if fast.HEADER.unpack_from(chunk)[1] == fast.END:
+                chunk = chunk[:24] + bytes(32) + chunk[56:]
+            return 0, chunk
+        with self.assertRaisesRegex(fast.FastReadError, "SHA-256 mismatch"):
+            self.write(FastReadLibusb(Model(make_disk(), TABLE), mangle=corrupt_end))
 
     def test_wire_sizes(self):
         self.assertEqual(fast.REQUEST.size, 64)

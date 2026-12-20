@@ -42,13 +42,35 @@ void sha256_starts(sha256_context *ctx) { sha_starts(); }
 void sha256_update(sha256_context *ctx, const uint8_t *input, uint32_t length) { sha_update(input, length); }
 void sha256_finish(sha256_context *ctx, uint8_t digest[32]) { sha_finish(digest); }
 
+unsigned long timer_get_us(void) { return 0; }
+
+/* The eMMC driver runs the hook while it waits for DMA; a few turns per transfer. */
+static void dma_wait(void)
+{
+	int i;
+
+	for (i = 0; i < 5 && jibo_mmc_wait_hook; ++i)
+		jibo_mmc_wait_hook();
+}
+
 unsigned long blk_dread(struct blk_desc *d, lbaint_t start, lbaint_t count, void *buf)
 {
 	if (d != &dev || start + count > dev.lba || (fail_sector >= start && fail_sector < start + count))
 		return 0;
+	dma_wait();
 	memcpy(buf, disk + start * 512, count * 512);
+	return count;
+}
+
+unsigned long blk_dwrite(struct blk_desc *d, lbaint_t start, lbaint_t count, const void *buf)
+{
+	if (d != &dev || start + count > dev.lba || (fail_sector >= start && fail_sector < start + count))
+		return 0;
+	memcpy(disk + start * 512, buf, count * 512);
+	dma_wait();
 	return count;
 }
 
 void harness_start(const u8 *request, unsigned int len) { jibo_fast_read_start(&stream, &dev, request, len); }
 unsigned int harness_next(u8 *buf) { return jibo_fast_read_next(&stream, buf); }
+void harness_write(const u8 *buf, unsigned int len) { jibo_fast_write_chunk(&stream, buf, len); }
