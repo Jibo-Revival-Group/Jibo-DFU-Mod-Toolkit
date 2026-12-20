@@ -482,7 +482,8 @@ def install_image(device, image, log=print, label="services"):
 
 
 def replace_folders(device, size, packages, work, reference=None, log=print):
-    """Replace folders on the skills partition with the packages' content, keeping everything else.
+    """Make SKILLS_ROOT hold exactly the packages' folders: every folder already in it (stock, Phoenix's or any
+    other skills) is deleted first; the rest of the partition (memories, photos, calibration) is kept.
     packages: {folder under SKILLS_ROOT: package path}. reference: this robot's own skills backup
     (an image path, or anything with read(offset, length) such as a .j5b partition), read instead of
     Jibo. Writes only changed blocks: new data first, metadata last."""
@@ -493,15 +494,17 @@ def replace_folders(device, size, packages, work, reference=None, log=print):
     fs.editable()
     before = fs.allocated()  # also reads every group's bitmaps, which debugfs loads
     lines, made = [], set()
-    if fs.lookup(SKILLS_ROOT) is None:
+    skills = fs.lookup(SKILLS_ROOT)
+    if skills is None:
         raise BenchError("Jibo has no skills folder (/opt/jibo/Jibo/Skills), so BEep won't edit this partition.")
+    for name, _ in sorted(fs.entries(fs.inode(skills))):
+        lines += fs.removal(SKILLS_ROOT + "/" + name)
     for index, (folder, package) in enumerate(sorted(packages.items())):
         path = SKILLS_ROOT + "/" + folder
         log("Unpacking " + folder + "…")
         entries = package_entries(package, work / "packages" / str(index))
-        lines += fs.removal(path)
         parent = path.rsplit("/", 1)[0]  # @be for @be/be
-        if parent not in made and fs.lookup(parent) is None:
+        if parent != SKILLS_ROOT and parent not in made:
             lines += ["mkdir " + _q(parent), "sif " + _q(parent) + " mode 040777"]
         made.add(parent)
         lines += ["mkdir " + _q(path), "sif " + _q(path) + " mode 040777"] + _populate(path, entries, everyone=True)
@@ -573,12 +576,12 @@ def write_order(sources):
 # -- var: mode, Wi-Fi, and BEaker for updates ----------------------------------------------------
 
 def edit_var(source, destination, ssid, password=None, open_network=False, endpoint=OTA_ENDPOINT):
-    """One var copy with: mode normal, or kept in oobe for a robot that was never set up; the Wi-Fi
+    """One var copy with: mode oobe (every robot, so 5x1's setup skill runs on his first boot); the Wi-Fi
     network; credentials.json pointed at BEaker (keys kept, local keys when missing, like PM step 6);
     and no queued update. Everything else on var stays as it was."""
     destination = Path(destination)
     previous = images.inspect_var(source)["mode"]
-    mode = "oobe" if previous == "oobe" else "normal"
+    mode = "oobe"
     middle = destination.with_name(destination.name + ".mode-wifi")
     middle.unlink(missing_ok=True)
     edit = images.edit_mode_wifi(source, middle, mode, ssid, password, open_network)

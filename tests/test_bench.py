@@ -208,8 +208,10 @@ class SkillsEditTests(unittest.TestCase):
         (skills / "other-skill").mkdir()
         (skills / "other-skill/keep.js").write_bytes(os.urandom(5000))
         os.symlink("keep.js", skills / "other-skill/link.js")
+        (skills / "phoenix-be-11-0-1-parity/lib").mkdir(parents=True)  # a Phoenix skill folder
+        (skills / "phoenix-be-11-0-1-parity/lib/region_config.json").write_text('{"endpoint":"http://phoenix"}')
         self.keep = {"/jibo/Knowledge/memory.json": os.urandom(20000), "/jibo/Photos/p1.jpg": os.urandom(300000),
-                     "/jibo/Jibo/Skills/other-skill/keep.js": (skills / "other-skill/keep.js").read_bytes()}
+                     "/mfg/calibration.json": os.urandom(3000)}
         for name, data in self.keep.items():
             path = tree / name.lstrip("/")
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,8 +233,11 @@ class SkillsEditTests(unittest.TestCase):
         self.assertEqual(fsck(self.robot).returncode, 0, fsck(self.robot).stdout)
         for name, data in self.keep.items():
             self.assertEqual(images._extract(self.robot, name, self.work / "out"), data, name)
-        self.assertIn('"keep.js"', debugfs(self.robot, "stat /jibo/Jibo/Skills/other-skill/link.js"))
         base = "/jibo/Jibo/Skills/"
+        # only BEam's folders are left in Skills: stock, Phoenix's and any other skills are gone
+        listing = debugfs(self.robot, "ls -p " + base) + debugfs(self.robot, "ls -p " + base + "@be")
+        names = {line.split("/")[5] for line in listing.splitlines() if line.count("/") >= 6} - {".", ".."}
+        self.assertEqual(names, {"@be", "be", "jibo-tbd", "oobe-config"})
         for name, data, _ in self.be:
             self.assertEqual(images._extract(self.robot, base + "@be/be/" + name, self.work / "out"), data)
         self.assertIn("Mode:  0777", debugfs(self.robot, "stat " + base + "@be/be/index.html"))
@@ -242,7 +247,7 @@ class SkillsEditTests(unittest.TestCase):
         self.assertIsNone(images._extract(self.robot, base + "@be/be/node_modules/m1/lib/f1.js",
                                           self.work / "out", optional=True))
 
-    def test_beam_replaces_its_folders_and_keeps_everything_else(self):
+    def test_beam_replaces_every_skill_folder_and_keeps_his_files(self):
         before = self.robot.read_bytes()
         device = FakeDevice(self.robot)
         result = bench.replace_folders(device, self.size, self.packages, self.work / "edit", log=lambda line: None)
@@ -349,8 +354,14 @@ class SystemTests(unittest.TestCase):
         self.assertEqual(fsck(robot).returncode, 0)
         for name, data, _ in files:
             self.assertEqual(images._extract(robot, "/" + name, self.work / "out"), data)
-        self.assertTrue(device.written_units() <= bench.Ext4(bench.FileSource(image).read, self.size).allocated())
+        used = bench.Ext4(bench.FileSource(image).read, self.size).allocated()
+        self.assertTrue(device.written_units() <= used)
         self.assertEqual(device.reads, [])
+        # every block the new filesystem uses (its metadata included) is the image's: nothing of the old system
+        # can show through; only blocks it marks free keep old bytes, and nothing reads those
+        new, old = image.read_bytes(), robot.read_bytes()
+        self.assertEqual([u for u in sorted(used) if new[u * 4096:(u + 1) * 4096] != old[u * 4096:(u + 1) * 4096]], [])
+        self.assertNotIn("Release-3.3.4", debugfs(robot, "cat /usr/bin/jibo-version"))
 
 
 @unittest.skipUnless(TOOLS, "ext4 tools are required")
@@ -383,17 +394,17 @@ class VarEditTests(unittest.TestCase):
     def get(self, image, path):
         return images._extract(image, path, self.work / "readback", optional=True)
 
-    def test_a_set_up_robot_goes_normal_keeps_his_keys_and_points_at_beaker(self):
+    def test_a_set_up_robot_goes_to_oobe_keeps_his_keys_and_points_at_beaker(self):
         var = self.make_var("int-developer", b'{"accessKeyId":"AK","secretAccessKey":"SK","region":"us","endpoint":"https://api.jibo.com","x":1}')
         before = images.sha256_file(var)
         result = bench.edit_var(var, self.work / "edited.ext4", "Home", "password123")
         edited = self.work / "edited.ext4"
         self.assertEqual((result["previous_mode"], result["mode"], result["oobe"], result["new_keys"]),
-                         ("int-developer", "normal", False, False))
+                         ("int-developer", "oobe", True, False))
         self.assertEqual(json.loads(self.get(edited, bench.CREDENTIALS)),
                          {"accessKeyId": "AK", "secretAccessKey": "SK", "region": "api",
                           "endpoint": "http://joap.5x1.com:80", "x": 1})
-        self.assertEqual(json.loads(self.get(edited, images.VAR_MODE_PATH))["mode"], "normal")
+        self.assertEqual(json.loads(self.get(edited, images.VAR_MODE_PATH))["mode"], "oobe")
         self.assertIn(b"ssid=" + b"Home".hex().encode(), self.get(edited, images.VAR_WIFI_PATH))
         self.assertIsNone(self.get(edited, bench.OTA_QUEUE))
         self.assertEqual(self.get(edited, "/jibo/identity.json"), b'{"serial_number":"keep"}')
@@ -412,12 +423,16 @@ class VarEditTests(unittest.TestCase):
         self.assertEqual(len(creds["secretAccessKey"]), 64)
         self.assertIn("Mode:  0600", debugfs(edited, "stat " + bench.CREDENTIALS))
 
-    def test_only_oobe_mode_counts_as_oobe(self):
-        for mode in ("normal", "developer", "int-developer"):
+    def test_every_mode_ends_in_oobe_with_the_wifi_in_the_same_edit(self):
+        for mode in ("normal", "developer", "int-developer", "identified"):
             with self.subTest(mode=mode):
                 var = self.make_var(mode, b"{}")
-                result = bench.edit_var(var, self.work / (mode + "-edited.ext4"), "Home", open_network=True)
-                self.assertEqual((result["mode"], result["oobe"], result["new_keys"]), ("normal", False, True))
+                edited = self.work / (mode + "-edited.ext4")
+                result = bench.edit_var(var, edited, "Home", open_network=True)
+                self.assertEqual((result["previous_mode"], result["mode"], result["oobe"], result["new_keys"]),
+                                 (mode, "oobe", True, True))
+                self.assertEqual(json.loads(self.get(edited, images.VAR_MODE_PATH))["mode"], "oobe")
+                self.assertIn(b"ssid=" + b"Home".hex().encode(), self.get(edited, images.VAR_WIFI_PATH))
 
 
 class CredentialsTests(unittest.TestCase):
