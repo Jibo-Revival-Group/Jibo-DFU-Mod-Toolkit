@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SHOFEL_COMMIT = "31ac3a260c8a1501869aff6690b3b9ad4904ef58"
 SHOFEL_REPOSITORY = "https://github.com/devsparx/ShofEL2-for-T124.git"
 PINNED_SIZE = "#define DFU_STAGE2_LOADER_SIZE 415088u"
+PINNED_VECTOR = "#define DFU_STAGE2_VECTOR_WORD 0xEA000016u"
 PINNED_HASH = (
     "    0x8f, 0x46, 0x06, 0x2f, 0x2d, 0x20, 0x18, 0x24,\n"
     "    0x33, 0x70, 0x93, 0xa1, 0xe4, 0xc1, 0x54, 0xe3,\n"
@@ -257,6 +258,12 @@ def main():
         updated = original.replace(PINNED_SIZE,
                                    "#define DFU_STAGE2_LOADER_SIZE {}u".format(size))
         updated = updated.replace(PINNED_HASH, candidate_hash)
+        # Stage-2 compares the loader's first word before COMPLETE; it is toolchain-dependent
+        # (GCC 4.9.3 Buildroot: 0xEA000016, other toolchains 0xEA00000F), so take it from the loader.
+        first_word = int.from_bytes(loader.read_bytes()[:4], "little")
+        if first_word >> 24 != 0xEA or updated.count(PINNED_VECTOR) != 1:
+            raise RuntimeError("the loader does not start with an ARM branch, or the stage protocol changed")
+        updated = updated.replace(PINNED_VECTOR, "#define DFU_STAGE2_VECTOR_WORD 0x{:08X}u".format(first_word))
         updated = updated.replace(
             "/* SHA-256 of the current signed-skills-bundle-20260923/loader.bin. */",
             "/* SHA-256 of the manifest-checked experimental file-RPC loader. */")

@@ -1340,7 +1340,7 @@ index 9e49a2f..b183e27 100644
 +
 +    if (receive_stage_ack(rcm_usb, &ack) < 0) {
 +        fprintf(stderr,
-+                "Error: stage-2 did not confirm both stream and DRAM readback hashes.\n");
++                "Error: stage-2 sent no final status after the last chunk (it stopped before its checks finished).\n");
 +        send_stage_reset(rcm_usb);
 +        return -1;
 +    }
@@ -1351,7 +1351,7 @@ index 9e49a2f..b183e27 100644
 +                    "Error: staged loader verified, but SPL stack/malloc DRAM checks failed.\n");
 +        else
 +            fprintf(stderr,
-+                    "Error: stage-2 did not confirm both stream and DRAM readback hashes.\n");
++                    "Error: stage-2 refused the staged loader (code 0x%08x, chunk %u: 0x80000003 stream hash, 0x80000004 DRAM readback, 0x80000005 first word).\n", ack.code, ack.chunk_index);
 +        send_stage_reset(rcm_usb);
 +        return -1;
 +    }

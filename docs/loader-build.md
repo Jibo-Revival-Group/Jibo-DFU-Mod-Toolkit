@@ -118,3 +118,27 @@ python3 scripts/build_file_level_entry.py --loader assets/loader.bin \
 ```
 
 The builder checks the image against its manifest, starts from the pinned ShofEL source commit, applies the stage-2 patch, replaces the stage-2 size and hash, and runs the ShofEL tests. A matching local build is reused. The previous loader entered DFU on Moth and passed a direct mode-file write and metadata readback. On 2026-09-28 this build entered DFU and passed pipelined reads at 4, 8, 16 and 32 KiB, queued 16 and 32 KiB var writes checked by readback, dfu-util 0.9 reads, the GPT probe and a file-RPC stat. File-RPC writes, Wi-Fi file writes and full updates have not yet run on it.
+
+## Stage-2 first-word check and the GCC 4.9.3 candidate (never run on a robot)
+
+Stage-2 accepts a staged loader only if its first word equals `DFU_STAGE2_VECTOR_WORD` (ack
+`0x80000005` otherwise). That word is the SPL's `b reset`, and it depends on the toolchain, not the
+patches: the pinned Buildroot 2015.11 build aligns `reset` to 32 bytes (`0xEA000016`), every other
+toolchain tried here (Ubuntu GCC 15, ARM Embedded GCC 4.9.3) does not (`0xEA00000F`). The GCC 14
+stage-2 built for the GCC 15 candidates still checked `0xEA000016`, which is why that robot try ended
+in "did not confirm" and a reset to APX. `build_file_level_entry.py` now takes the word from the loader.
+
+The shipped stage-2 binary has four loader-dependent spots (size at 0x358, size-1 loop end at 0x370,
+first word at 0x37C, SHA-256 at 0x1C10). Patching only the size and hash leaves the loop expecting
+the old length, so stage-2 waits forever for one more chunk (the second robot try: no final ack, no
+reset). `scripts/retarget_stage2.py LOADER OUT` patches all four; `scripts/stage2_emulate.py STAGE2
+LOADER launch` (`pip install unicorn`) runs the receive path against the real host protocol and must
+print `final: COMPLETE`.
+
+`assets/winusb-fast-read-gcc49-candidate/` (now the default on `modjibo-test`) is the WinUSB + block
+mailbox + fast read stack built with GCC 4.9.3 (ARM Embedded 4.9-2015q3, from Launchpad; needs
+`libc6-i386`) and dtc 1.4.1 through a fake `--host` directory: 437,216 bytes padded, SHA-256
+`94ba42696c1eb3fdabbca2f2cb66cce9cd5ebce1291c98131c9dc5fa99b5ef91`, with the retargeted shipping
+stage-2 (`a5bdd6f0…`). `assets/shipping-gcc49-control/` is the shipping stack with the same toolchain
+(432,176 bytes, `b4ab17c9…`, stage-2 `53478890…`), a control that separates toolchain problems from
+patch problems. Neither is byte-identical to a Buildroot build.
