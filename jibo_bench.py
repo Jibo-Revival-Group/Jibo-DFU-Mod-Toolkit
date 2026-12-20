@@ -549,7 +549,7 @@ def apply_edit(device, fs, before, lines, work, log=print, label="skills", again
         fresh = sorted(set(changed) - set(known))  # blocks that were free: harmless if a write stops here
         log("Writing {} MiB of new {}, then {} KiB of filesystem changes…".format(
             len(fresh) * BLOCK >> 20, label, len(known) * BLOCK >> 10))
-        _write(device, local, fresh, log)
+        _write(device, local, _differing(device, fresh, local), log)  # hashed first: the mailbox writes only blocks it has seen
         _write(device, local, [u for u in known if u], log)
         _write(device, local, [u for u in known if not u], log)  # the superblock last
         log("Checking every written block…")

@@ -25,16 +25,22 @@ class FakeDevice:
     """One partition through the block mailbox's host API, with a log of what was asked."""
 
     def __init__(self, path):
-        self.path, self.reads, self.writes, self.hashed = Path(path), [], [], 0
+        self.path, self.reads, self.writes, self.hashed, self.seen = Path(path), [], [], 0, set()
+
+    def _see(self, offset, length):
+        self.seen.update(range(offset // bench.BLOCK, -(-(offset + length) // bench.BLOCK)))
 
     def read(self, offset, length):
         self.reads.append((offset, length))
+        self._see(offset, length)
         with self.path.open("rb") as stream:
             stream.seek(offset)
             return stream.read(length)
 
     def write(self, offset, data):
         assert offset % bench.BLOCK == 0 and len(data) % bench.BLOCK == 0 and data
+        unseen = set(range(offset // bench.BLOCK, (offset + len(data)) // bench.BLOCK)) - self.seen
+        assert not unseen, "like the mailbox: read or hash block {} before writing it".format(min(unseen or {0}))
         self.writes.append((offset, len(data)))
         with self.path.open("r+b") as stream:
             stream.seek(offset)
@@ -42,6 +48,7 @@ class FakeDevice:
 
     def hashes(self, offset, count):
         self.hashed += count
+        self._see(offset, count * bench.BLOCK)
         data = FileReader(self.path).read(offset, count * bench.BLOCK)
         return [hashlib.sha256(data[i * bench.BLOCK:(i + 1) * bench.BLOCK]).hexdigest() for i in range(count)]
 
@@ -169,10 +176,10 @@ class ServicesImageTests(unittest.TestCase):
         robot.write_bytes(bytes(self.size))
 
         class ReadWrite:
-            read, write = FakeDevice.read, FakeDevice.write
+            read, write, _see = FakeDevice.read, FakeDevice.write, FakeDevice._see
 
             def __init__(self, path):
-                self.path, self.reads, self.writes = path, [], []
+                self.path, self.reads, self.writes, self.seen = path, [], [], set()
         result = bench.install_image(bench.ReadHashes(ReadWrite(robot)), image, log=lambda line: None)
         self.assertEqual(result["status"], "verified")
         self.assertEqual(fsck(robot).returncode, 0)
