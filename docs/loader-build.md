@@ -137,8 +137,11 @@ print `final: COMPLETE`.
 
 `assets/winusb-fast-read-gcc49-candidate/` (now the default on `modjibo-test`) is the WinUSB + block
 mailbox + fast read stack built with GCC 4.9.3 (ARM Embedded 4.9-2015q3, from Launchpad; needs
-`libc6-i386`) and dtc 1.4.1 through a fake `--host` directory: 437,216 bytes padded, SHA-256
-`94ba42696c1eb3fdabbca2f2cb66cce9cd5ebce1291c98131c9dc5fa99b5ef91`, with the retargeted shipping
-stage-2 (`a5bdd6f0…`). `assets/shipping-gcc49-control/` is the shipping stack with the same toolchain
+`libc6-i386`) and dtc 1.4.1 through a fake `--host` directory: 437,248 bytes padded, SHA-256
+`efb2e69b2a5feb90acfa26088cf8bc59f676ad07fe38d066392e16d03123c318`, with the retargeted shipping
+stage-2 (`2c5d9cd7…`). It reproduces byte for byte with `--file-level-candidate --dfu-queue-candidate
+--block-rpc-candidate --fast-read-candidate --winusb-candidate`; the fast read also serves `recovery`
+(the only partition of a full backup it lacked; the 437,216-byte `94ba4269…` build before it did not). Booted
+on a robot (read-only). `assets/shipping-gcc49-control/` is the shipping stack with the same toolchain
 (432,176 bytes, `b4ab17c9…`, stage-2 `53478890…`), a control that separates toolchain problems from
 patch problems. Neither is byte-identical to a Buildroot build.

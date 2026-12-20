@@ -57,7 +57,7 @@ index 0000000..b949bb2
 +{
 +	return !strcmp(name, "rootfsA") || !strcmp(name, "rootfsB") ||
 +		!strcmp(name, "services") || !strcmp(name, "skills") ||
-+		!strcmp(name, "var");
++		!strcmp(name, "var") || !strcmp(name, "recovery");
 +}
 +
 +/* dfu_mmc.c's jibo_file_partition, looked up by name: unique, inside the disk, no overlap. */

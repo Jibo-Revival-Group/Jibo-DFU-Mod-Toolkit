@@ -27,7 +27,7 @@ Request, 64 bytes on bulk OUT:
 | 0 | `JIBOFR1\0` |
 | 8 | tag (u32, echoed in every chunk) |
 | 12 | 0 (u32) |
-| 16 | partition name, NUL-terminated in 16 bytes: `var`, `services`, `skills`, `rootfsA`, `rootfsB` |
+| 16 | partition name, NUL-terminated in 16 bytes: `var`, `services`, `skills`, `rootfsA`, `rootfsB`, `recovery` |
 | 32 | start sector (u64, 512-byte sectors from the partition start) |
 | 40 | sector count (u64, > 0) |
 | 48 | 16 zero bytes |

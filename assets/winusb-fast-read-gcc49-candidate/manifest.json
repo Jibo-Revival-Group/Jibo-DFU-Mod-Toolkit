@@ -1,9 +1,9 @@
 {
  "kind": "experimental-file-rpc-loader",
- "source_commit": "bca770a + firmware/block-rpc.patch + firmware/fast-read.patch + firmware/winusb.patch; scripts/build_loader.py --file-level-candidate --dfu-queue-candidate --block-rpc-candidate --fast-read-candidate --winusb-candidate",
- "size_bytes": 437216,
- "sha256": "94ba42696c1eb3fdabbca2f2cb66cce9cd5ebce1291c98131c9dc5fa99b5ef91",
+ "source_commit": "bca770a + firmware/block-rpc.patch + firmware/fast-read.patch (recovery served) + firmware/winusb.patch; scripts/build_loader.py --file-level-candidate --dfu-queue-candidate --block-rpc-candidate --fast-read-candidate --winusb-candidate",
+ "size_bytes": 437248,
+ "sha256": "efb2e69b2a5feb90acfa26088cf8bc59f676ad07fe38d066392e16d03123c318",
  "toolchain": "arm-none-eabi-gcc 4.9.3 20150529 (GNU Tools for ARM Embedded 4.9-2015q3, binutils 2.24), dtc 1.4.1, through a fake Buildroot host dir; the same GCC version as the pinned Buildroot 2015.11 toolchain but not byte-identical to it",
- "hardware_tested": false,
- "hardware_test": "None. Never booted on a robot."
+ "hardware_tested": true,
+ "hardware_test": "2026-12-20: booted on a Phoenix robot through ShofEL to 0955:701a (bcdDevice 12.21, DFU alts bInterfaceProtocol 2); read-only fast reads of recovery, var and skills checked by SHA-256. No writes."
 }

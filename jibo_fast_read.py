@@ -19,7 +19,7 @@ import jibo_dfu_pipeline as pipeline
 
 MARKER = "jibo-fast-read-v1"
 INTERFACE = (0xFF, 0x4A, 0x46)    # vendor class, 'J', 'F': no OS binds it as a disk
-PARTITIONS = jibo_block_rpc.PARTITIONS
+PARTITIONS = jibo_block_rpc.PARTITIONS + ("recovery",)  # read-only, so wider than the mailbox
 BLOCK = 512
 CHUNK = 128 * 1024
 DEPTH = 4                         # bulk IN transfers in flight

@@ -24,7 +24,7 @@ HOST_CC = shutil.which("cc") or shutil.which("gcc")
 SECTORS = 4096                      # a 2 MiB disk
 NO_FAIL = 2 ** 64 - 1
 # GPT-like table: (name, start, size). var is 5 whole chunks plus 10 sectors.
-TABLE = [("boot", 34, 100), ("var", 200, 1290), ("skills", 1500, 2000), ("services", 3600, 400)]
+TABLE = [("boot", 34, 100), ("recovery", 140, 50), ("var", 200, 1290), ("skills", 1500, 2000), ("services", 3600, 400)]
 
 
 def make_disk():
@@ -32,7 +32,7 @@ def make_disk():
     for sector in range(SECTORS):
         if (sector // 256) % 2 == 0 or sector % 7 == 0:   # zero chunks only where a whole chunk is clear
             disk[sector * 512:(sector + 1) * 512] = bytes((sector + i) % 251 + 1 for i in range(512))
-    var_start = TABLE[1][1]
+    var_start = TABLE[2][1]
     disk[(var_start + 256) * 512:(var_start + 512) * 512] = bytes(256 * 512)   # var chunk 1 is all zero
     return disk
 
@@ -151,6 +151,7 @@ def vectors():
         ("var middle", req("var", 100, 700, 2)),
         ("one sector", req("var", 1289, 1, 3)),
         ("skills", req("skills", 0, 2000, 4)),
+        ("recovery", req("recovery", 0, 50, 12)),
         ("past the end", req("var", 1289, 2, 5)),
         ("start past the end", req("var", 1290, 1, 6)),
         ("zero count", req("var", 0, 0, 7)),
