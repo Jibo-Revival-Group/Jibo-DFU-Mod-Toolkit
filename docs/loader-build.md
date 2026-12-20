@@ -142,6 +142,8 @@ mailbox + fast read stack built with GCC 4.9.3 (ARM Embedded 4.9-2015q3, from La
 stage-2 (`2c5d9cd7…`). It reproduces byte for byte with `--file-level-candidate --dfu-queue-candidate
 --block-rpc-candidate --fast-read-candidate --winusb-candidate`; the fast read also serves `recovery`
 (the only partition of a full backup it lacked; the 437,216-byte `94ba4269…` build before it did not). Booted
-on a robot (read-only). `assets/shipping-gcc49-control/` is the shipping stack with the same toolchain
+on a robot (read-only). Replaced by cand2 (`firmware/fast-read.patch` as of 3b6772d: no 1 ms tegra_mmc wait, hashing
+during eMMC DMA, bulk writes, `reserve_noncached()`): 441,504 bytes, `53564bd6…`, stage-2 `b184300c…`; on a robot
+(CPU USB port) fast read 29-30 MiB/s, fast write 17-23 MiB/s, identical rewrites verified. `assets/shipping-gcc49-control/` is the shipping stack with the same toolchain
 (432,176 bytes, `b4ab17c9…`, stage-2 `53478890…`), a control that separates toolchain problems from
 patch problems. Neither is byte-identical to a Buildroot build.

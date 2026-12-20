@@ -314,9 +314,9 @@ class PackageTests(unittest.TestCase):
         self.assertIn("rcm-buttons.png", reason)
 
     def test_pinned_file_loader_hash(self):
-        self.assertEqual(package.PINNED_LOADER_SIZE, 437_248)
+        self.assertEqual(package.PINNED_LOADER_SIZE, 441_504)
         self.assertEqual(package.PINNED_LOADER_SHA256,
-                         "efb2e69b2a5feb90acfa26088cf8bc59f676ad07fe38d066392e16d03123c318")
+                         "53564bd65a8cdbada92bcc3d75de1959662a27021fe2fd76a1a72a4085fc71f9")
 
 
 if __name__ == "__main__":

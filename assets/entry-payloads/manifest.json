@@ -2,10 +2,10 @@
   "kind": "shofel-entry-arm-payloads",
   "shofel_commit": "31ac3a260c8a1501869aff6690b3b9ad4904ef58",
   "patch_sha256": "c4e5fe3e2658648a613153a0e6fc9e8454715863c2cf1630d95afddb4481ce2b",
-  "loader_sha256": "efb2e69b2a5feb90acfa26088cf8bc59f676ad07fe38d066392e16d03123c318",
+  "loader_sha256": "53564bd65a8cdbada92bcc3d75de1959662a27021fe2fd76a1a72a4085fc71f9",
   "files_sha256": {
     "intermezzo.bin": "c1989c4f459d4c1be6906548a4846997ca4f8b9b46dedeaf77e2b25068045bcc",
-    "dfu_stage2.bin": "2c5d9cd7a0c6a58020da4d9f8a8b2b5c6541c4628aae22434f966f6feb73073d"
+    "dfu_stage2.bin": "b184300c03eda17d9c750d949759e644a37e73d12175e17d9cc8a7f7cd1619fa"
   },
   "toolchain": "dfu_stage2.bin: the hardware-tested shipping stage-2 (708a8c62...) retargeted by scripts/retarget_stage2.py (size, size-1, first word, SHA-256); checked with scripts/stage2_emulate.py"
 }
