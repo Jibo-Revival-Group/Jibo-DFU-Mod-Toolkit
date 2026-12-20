@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 
 import jibo_images as images
-from jibo_blocks import _has_super, ranges
+from jibo_blocks import _has_super, _progress, _progress_line, ranges
 
 BLOCK = 4096
 ZERO = bytes(BLOCK)
@@ -440,24 +440,20 @@ def build_image(package, image, work, size=SERVICES_SIZE, label="services", inod
 
 # -- Writing changed blocks ----------------------------------------------------------------------
 
-def _progress_line(verb, done, total):
-    """A line BEep's window turns into time left and speed ("Writing 12.0/300.0 MiB")."""
-    return "{} {:.1f}/{:.1f} MiB".format(verb, done / 1048576, total / 1048576)
-
-
 def _differing(device, units, local, log=None):
     """The units whose hash on the device differs from local(unit) -> bytes. log: progress lines."""
     units, found, i, window = sorted(units), [], 0, getattr(device, "window", 4096)
+    gap, progress = getattr(device, "gap", 64), _progress(log, "Checked", len(units) * BLOCK)
     while i < len(units):
         first, j = units[i], i
-        # One span per request, split at gaps, so the device doesn't hash blocks nobody asked about.
-        while j < len(units) and units[j] < first + window and (j == i or units[j] - units[j - 1] <= 64):
+        # One span per request, split at gaps, so the device doesn't hash blocks nobody asked about
+        # (a device whose requests cost more than reading a few blocks says a bigger gap).
+        while j < len(units) and units[j] < first + window and (j == i or units[j] - units[j - 1] <= gap):
             j += 1
         remote = [_digest(h) for h in device.hashes(first * BLOCK, units[j - 1] - first + 1)]
         found += [u for u in units[i:j] if remote[u - first] != _sha(local(u))]
         i = j
-        if log and len(units) * BLOCK >= 1 << 20:
-            log(_progress_line("Checked", i * BLOCK, len(units) * BLOCK))
+        progress(i * BLOCK)
     return found
 
 
@@ -471,15 +467,14 @@ def _image_units(image):
 
 
 def _write(device, local, units, log):
-    done, total = 0, len(units) * BLOCK
+    done, progress = 0, _progress(log, "Wrote", len(units) * BLOCK)
     for first, count in ranges(units):
         step = getattr(device, "write_units", WRITE_UNITS)  # a fast-write device takes bigger requests
         for start in range(first, first + count, step):
             n = min(step, first + count - start)
             device.write(start * BLOCK, b"".join(local(u) for u in range(start, start + n)))
             done += n * BLOCK
-            if log and total >= 1 << 20:
-                log(_progress_line("Wrote", done, total))
+            progress(done)
 
 
 def install_image(device, image, log=print, label="services"):
@@ -549,7 +544,7 @@ def apply_edit(device, fs, before, lines, work, log=print, label="skills", again
         raise BenchError("BEep couldn't plan the {} change safely, so nothing was written.".format(label))
     known = sorted(u for u in changed if u in fs.units)
     log("Checking {} blocks on Jibo before writing…".format(len(known)))
-    if _differing(device, known, fs.units.__getitem__):
+    if _differing(device, known, fs.units.__getitem__, log):
         raise BenchError("Jibo's storage doesn't match what BEep read, so nothing was written. " + again + ".")
     rollback = work / "rollback-blocks.bin"
     with rollback.open("wb") as out:

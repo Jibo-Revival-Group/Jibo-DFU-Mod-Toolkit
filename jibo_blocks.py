@@ -125,6 +125,24 @@ def guard_blocks(image, changed):
 
 # -- The write ------------------------------------------------------------------------------------
 
+def _progress_line(verb, done, total):
+    """A line BEep's window turns into time left and speed ("Writing 12.0/300.0 MiB")."""
+    return "{} {:.1f}/{:.1f} MiB".format(verb, done / 1048576, total / 1048576)
+
+
+def _progress(log, verb, total):
+    """progress(done): a progress line about once a second and at the end (every step on Jibo's storage says
+    one, so BEep can show time left and speed), or nothing without log."""
+    last = [time.monotonic()]
+
+    def progress(done):
+        now = time.monotonic()
+        if log and (now - last[0] >= 1 or done >= total):
+            last[0] = now
+            log(_progress_line(verb, done, total))
+    return progress
+
+
 def _read_image(stream, first, count):
     stream.seek(first * BLOCK)
     return stream.read(count * BLOCK)
@@ -162,12 +180,15 @@ def write_changed_blocks(device, reference, edited, directory, log=print):
         "block_size": BLOCK, "changed_blocks": changed, "checked_blocks": checked, "status": "checking"}
     record_path.write_text(json.dumps(record))
     with Path(reference).open("rb") as ref, Path(edited).open("rb") as new:
+        progress, done = _progress(log, "Checked", len(checked) * BLOCK), 0
         for first, count in ranges(checked):
+            done += count * BLOCK
             if not _matches(device, ref, first, count):
                 record["status"] = "live blocks differ"
                 record_path.write_text(json.dumps(record))
                 raise BlockError("Jibo's storage doesn't match the copy BEep edited (block {}), so nothing "
                                  "was written. Run this step again to start from a fresh read.".format(first))
+            progress(done)
         rollback = directory / "rollback-blocks.bin"
         with rollback.open("wb") as out:
             for first, count in ranges(changed):
@@ -179,15 +200,21 @@ def write_changed_blocks(device, reference, edited, directory, log=print):
              "sha256": record["rollback_sha256"]}))
         record_path.write_text(json.dumps(record))
         log("Writing {} changed blocks ({} KiB)…".format(len(changed), len(changed) * BLOCK // 1024))
+        progress, done = _progress(log, "Wrote", len(changed) * BLOCK), 0
         for first, count in ranges(changed):
             device.write(first * BLOCK, _read_image(new, first, count))
+            done += count * BLOCK
+            progress(done)
         log("Reading every written block back…")
+        progress, done = _progress(log, "Checked", len(changed) * BLOCK), 0
         for first, count in ranges(changed):
+            done += count * BLOCK
             if not _matches(device, new, first, count):
                 record["status"] = "verification failed"
                 record_path.write_text(json.dumps(record))
                 raise BlockError("Block {} didn't read back as written. The original blocks are saved in {} "
                                  "so they can be put back.".format(first, rollback))
+            progress(done)
     record["status"] = "verified"
     record_path.write_text(json.dumps(record))
     return {"status": "verified", "blocks": len(changed), "bytes": len(changed) * BLOCK,

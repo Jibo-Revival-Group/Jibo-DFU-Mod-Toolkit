@@ -170,6 +170,18 @@ class ServicesImageTests(unittest.TestCase):
         self.assertEqual(bench.install_image(again, image, log=lambda line: None), {"status": "unchanged", "blocks": 0})
         self.assertEqual(again.writes, [])
 
+    def test_a_device_with_a_bigger_gap_is_asked_once_and_every_check_says_progress(self):
+        robot = self.work / "robot.img"
+        robot.write_bytes(bytes(1 << 20))
+        device, lines, calls = FakeDevice(robot), [], []
+        hashes = device.hashes
+        device.hashes = lambda offset, count: calls.append(count) or hashes(offset, count)
+        self.assertEqual(bench._differing(device, [0, 200], lambda u: bytes(bench.BLOCK), lines.append), [])
+        self.assertEqual((calls, lines), ([1, 1], ["Checked 0.0/0.0 MiB"]))  # mailbox: split at gaps > 64
+        device.gap, calls[:] = 256, []
+        bench._differing(device, [0, 200], lambda u: bytes(bench.BLOCK))
+        self.assertEqual(calls, [201])
+
     def test_slow_mode_device_without_hashes_works_through_reads(self):
         image = self.build()
         robot = self.work / "robot.img"
