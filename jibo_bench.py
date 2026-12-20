@@ -465,8 +465,9 @@ def _image_units(image):
 
 def _write(device, local, units, log):
     for first, count in ranges(units):
-        for start in range(first, first + count, WRITE_UNITS):
-            n = min(WRITE_UNITS, first + count - start)
+        step = getattr(device, "write_units", WRITE_UNITS)  # a fast-write device takes bigger requests
+        for start in range(first, first + count, step):
+            n = min(step, first + count - start)
             device.write(start * BLOCK, b"".join(local(u) for u in range(start, start + n)))
 
 
