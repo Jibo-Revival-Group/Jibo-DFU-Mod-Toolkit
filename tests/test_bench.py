@@ -369,7 +369,7 @@ class VarEditTests(unittest.TestCase):
     STOCK = (b"auto lo\niface lo inet loopback\n\nauto wlan0\niface wlan0 inet dhcp\n"
              b"\tpost-up wireless-startup\n\tpre-down wpa_cli -i wlan0 terminate\n")
 
-    def make_var(self, mode, credentials=None, queue=True):
+    def make_var(self, mode, credentials=None, queue=True, hosts=None):
         var = self.work / (mode + ".ext4")
         with var.open("wb") as stream:
             stream.truncate(16 * MIB)
@@ -380,6 +380,7 @@ class VarEditTests(unittest.TestCase):
                  ("/jibo/identity.json", b'{"serial_number":"keep"}')]
         files += [(bench.CREDENTIALS, credentials)] if credentials is not None else []
         files += [(bench.OTA_QUEUE, b'{"idx":0}')] if queue else []
+        files += [(bench.HOSTS, hosts)] if hosts is not None else []
         for path, content in files:
             local = self.work / "input"
             local.write_bytes(content)
@@ -433,6 +434,28 @@ class VarEditTests(unittest.TestCase):
                                  (mode, "oobe", True, True))
                 self.assertEqual(json.loads(self.get(edited, images.VAR_MODE_PATH))["mode"], "oobe")
                 self.assertIn(b"ssid=" + b"Home".hex().encode(), self.get(edited, images.VAR_WIFI_PATH))
+
+
+    def test_phoenix_server_names_are_taken_out_of_hosts(self):
+        hosts = (b"127.0.0.1 localhost\n# superseded by phoenix-repoint: 10.0.0.9 api.jibo.com\n"
+                 b"# >>> phoenix-repoint >>>\n# written by repoint-robot.sh -> Phoenix 192.168.1.50\n"
+                 b"192.168.1.50 api.jibo.com\n192.168.1.50 api-socket.jibo.com\n# <<< phoenix-repoint <<<\n"
+                 b"192.168.1.7 nas\n")
+        var = self.make_var("normal", b"{}", hosts=hosts)
+        images._run_debugfs(var, "sif " + bench.HOSTS + " mode 0100644", writable=True)
+        result = bench.edit_var(var, self.work / "edited.ext4", "Home", open_network=True)
+        edited = self.work / "edited.ext4"
+        self.assertTrue(result["phoenix_hosts_removed"])
+        self.assertEqual(self.get(edited, bench.HOSTS), b"127.0.0.1 localhost\n10.0.0.9 api.jibo.com\n192.168.1.7 nas\n")
+        self.assertIn("Mode:  0644", debugfs(edited, "stat " + bench.HOSTS))
+        self.assertEqual(fsck(edited).returncode, 0)
+        for plain in (None, b"127.0.0.1 localhost\n"):  # no hosts file, or no Phoenix block: left alone
+            with self.subTest(hosts=plain):
+                var = self.make_var("oobe", b"{}", hosts=plain)
+                edited = self.work / "plain-{}.ext4".format(plain is None)
+                result = bench.edit_var(var, edited, "Home", open_network=True)
+                self.assertFalse(result["phoenix_hosts_removed"])
+                self.assertEqual(self.get(edited, bench.HOSTS), plain)
 
 
 class CredentialsTests(unittest.TestCase):

@@ -15,6 +15,7 @@ and the skills partition is edited in a sparse local copy that holds only the bl
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -34,6 +35,11 @@ FEATURES = "none,has_journal,dir_index,extent,uninit_bg"  # exactly the stock 13
 OTA_ENDPOINT = "http://joap.5x1.com:80"  # BEaker; the same endpoint PM writes (keys kept)
 CREDENTIALS = "/jibo/credentials.json"  # /var/jibo/credentials.json
 OTA_QUEUE = "/jibo/ota.json"  # a queued update the stock updater would resume at boot
+HOSTS = "/etc/hosts"  # /var/etc/hosts: the root filesystem's /etc/hosts is a link to it
+# Phoenix's repoint scripts map <region>.jibo.com to the Phoenix server in a marked block and comment out older
+# entries for those names with this prefix; left in place, stock cloud calls would still reach that server.
+PHOENIX_BLOCK = re.compile(rb"^# >>> phoenix-repoint >>>[^\n]*\n(?:.*\n)*?# <<< phoenix-repoint <<<[^\n]*(?:\n|$)", re.M)
+PHOENIX_SUPERSEDED = re.compile(rb"^# superseded by phoenix-repoint: ", re.M)
 SKILLS_ROOT = "/jibo/Jibo/Skills"  # /opt/jibo/Jibo/Skills: the skills partition is mounted on /opt
 BEAM = ("@be/be", "jibo-tbd", "oobe-config", "jibo-diagnostics", "fin-goods-test")  # BEaker subsystem = folder
 WRITE_UNITS = 256  # 1 MiB per write request
@@ -578,7 +584,7 @@ def write_order(sources):
 def edit_var(source, destination, ssid, password=None, open_network=False, endpoint=OTA_ENDPOINT):
     """One var copy with: mode oobe (every robot, so 5x1's setup skill runs on his first boot); the Wi-Fi
     network; credentials.json pointed at BEaker (keys kept, local keys when missing, like PM step 6);
-    and no queued update. Everything else on var stays as it was."""
+    no queued update; and no Phoenix server names in /etc/hosts. Everything else on var stays as it was."""
     destination = Path(destination)
     previous = images.inspect_var(source)["mode"]
     mode = "oobe"
@@ -599,6 +605,10 @@ def edit_var(source, destination, ssid, password=None, open_network=False, endpo
         else:
             images._replace_file(destination, CREDENTIALS, content, temp)
         images._run_debugfs(destination, "rm " + OTA_QUEUE, writable=True, allow_missing=True)
+        hosts = images._extract(destination, HOSTS, temp / "hosts", optional=True)
+        clean_hosts = hosts and PHOENIX_SUPERSEDED.sub(b"", PHOENIX_BLOCK.sub(b"", hosts))
+        if hosts != clean_hosts:
+            images._replace_file(destination, HOSTS, clean_hosts, temp)
         images._replay_journal_on_copy(destination)
         if images._extract(destination, CREDENTIALS, temp / "check") != content or \
                 images._extract(destination, OTA_QUEUE, temp / "queue", optional=True) is not None:
@@ -608,6 +618,7 @@ def edit_var(source, destination, ssid, password=None, open_network=False, endpo
         destination.unlink(missing_ok=True)
         raise
     return {"previous_mode": previous, "mode": mode, "oobe": mode == "oobe", "new_keys": new_keys,
+            "phoenix_hosts_removed": hosts != clean_hosts,
             "wifi_startup_fixed": bool(edit["rtm2_wifi_startup_adjusted"] or edit["wifi_server_check_hook_added"])}
 
 
