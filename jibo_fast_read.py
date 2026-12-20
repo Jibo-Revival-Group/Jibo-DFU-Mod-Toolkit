@@ -256,6 +256,7 @@ class _Stream:
             raise FastReadUnavailable("The loader didn't accept the fast write.")
         digest, offset, end = hashlib.sha256(), start_block * BLOCK, (start_block + count) * BLOCK
         sent = collections.deque()  # byte offsets reached as each in-flight chunk completes
+        free = []  # completed chunk transfers, reused so memory stays at DEPTH chunks, not the whole write
         try:
             while offset < end or self.pending:
                 if offset < end and len(self.pending) < DEPTH:
@@ -265,13 +266,20 @@ class _Stream:
                     digest.update(data)
                     # Every chunk is a full-size transfer, so the loader's requests never end early.
                     chunk = HEADER.pack(WRITE_HEADER_MAGIC, DATA, 0, tag, len(data), offset, bytes(32))
-                    self._submit(self.ep_out, chunk + data + bytes(CHUNK - len(data)))
+                    payload = chunk + data + bytes(CHUNK - len(data))
+                    if free:
+                        urb = free.pop()
+                        ctypes.memmove(urb.buffer, payload, len(payload))
+                        self._submit(self.ep_out, urb=urb)
+                    else:
+                        self._submit(self.ep_out, payload)
                     offset += len(data)
                     sent.append(offset)
                     continue
                 _urb, status, _data = self._next()
                 if status:
                     raise FastReadError("A fast-write transfer failed (USB status {}).".format(status))
+                free.append(_urb)
                 done = sent.popleft()
                 if progress:
                     progress(done - start_block * BLOCK)
