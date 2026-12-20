@@ -11,8 +11,8 @@ import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PINNED_LOADER_SIZE = 432_064
-PINNED_LOADER_SHA256 = "7105edf6d7d9b68e32aef3f2c331a348e0612210cc9bd1c06bb26bba33b8e8c0"
+PINNED_LOADER_SIZE = 424_432
+PINNED_LOADER_SHA256 = "783a89a3a78be69e60b96e9c1e04dd964da6ecc4c778dbc88a5176e338f93f04"
 RCM_HELP_IMAGE = "assets/help/rcm-buttons.png"
 RCM_HELP_IMAGE_SHA256 = "52a31b30dc04c1b5432facf211697f27ca604fbcfdbb2b26f9bfcf80111b4fe9"
 BASELINE_LOADER_SHA256 = bytes.fromhex(

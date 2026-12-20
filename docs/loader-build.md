@@ -102,7 +102,11 @@ built with the GCC 15 method above, entry payloads rebuilt with arm-none-eabi-gc
   `783a89a3a78be69e60b96e9c1e04dd964da6ecc4c778dbc88a5176e338f93f04`. `dfu_stage2.bin` 10,008 bytes,
   `ddaf7a22cfba07e6…`.
 
-As with the block-mailbox candidate, `assets/loader.bin` and its pins are unchanged.
+On branch `modjibo-test` (a test build Zane asked for, not a release) `assets/winusb-fast-read-candidate/` is
+the default: copied to `assets/loader.bin`, `assets/manifest.json` and `assets/entry-payloads`, with
+`scripts/package.py`'s pin moved to it. The hardware-tested shipping loader (432,064 bytes, `7105edf6…`) and
+its entry payloads are kept in `assets/shipping-loader/`; copy them back over `assets/` and restore the pin to
+go back.
 
 The script enables the file RPC and eMMC-CID USB serial, then checks that the file RPC object was compiled. Its protocol and supported ext4 layouts are described in [the file-level protocol](../firmware/file-level-protocol.md).
 

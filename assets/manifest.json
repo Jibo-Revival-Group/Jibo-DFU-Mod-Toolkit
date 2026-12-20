@@ -1,8 +1,9 @@
 {
-  "kind": "experimental-file-rpc-loader",
-  "source_commit": "9a3d09941561c21570fedf4076c83cd187dcb9bf",
-  "size_bytes": 432064,
-  "sha256": "7105edf6d7d9b68e32aef3f2c331a348e0612210cc9bd1c06bb26bba33b8e8c0",
-  "hardware_tested": true,
-  "hardware_test": "2026-09-28: entered DFU through ShofEL; 4, 8, 16 and 32 KiB pipelined var reads, queued 16 and 32 KiB var writes checked by readback, dfu-util 0.9 reads, the GPT probe and a file-RPC stat matched. File-RPC writes and full updates have not run on this build."
+ "kind": "experimental-file-rpc-loader",
+ "source_commit": "bca770a + firmware/block-rpc.patch + firmware/fast-read.patch + firmware/winusb.patch (branch winusb); scripts/build_loader.py --file-level-candidate --dfu-queue-candidate --block-rpc-candidate --fast-read-candidate --winusb-candidate",
+ "size_bytes": 424432,
+ "sha256": "783a89a3a78be69e60b96e9c1e04dd964da6ecc4c778dbc88a5176e338f93f04",
+ "toolchain": "arm-linux-gnueabihf-gcc 15.2.0 (Ubuntu), dtc 1.7.2; NOT the pinned Buildroot 2015.11 GCC 4.9.3",
+ "hardware_tested": false,
+ "hardware_test": "None. Never booted on a robot."
 }
