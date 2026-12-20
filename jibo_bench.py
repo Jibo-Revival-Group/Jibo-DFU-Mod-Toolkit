@@ -440,8 +440,13 @@ def build_image(package, image, work, size=SERVICES_SIZE, label="services", inod
 
 # -- Writing changed blocks ----------------------------------------------------------------------
 
-def _differing(device, units, local):
-    """The units whose hash on the device differs from local(unit) -> bytes."""
+def _progress_line(verb, done, total):
+    """A line BEep's window turns into time left and speed ("Writing 12.0/300.0 MiB")."""
+    return "{} {:.1f}/{:.1f} MiB".format(verb, done / 1048576, total / 1048576)
+
+
+def _differing(device, units, local, log=None):
+    """The units whose hash on the device differs from local(unit) -> bytes. log: progress lines."""
     units, found, i, window = sorted(units), [], 0, getattr(device, "window", 4096)
     while i < len(units):
         first, j = units[i], i
@@ -451,6 +456,8 @@ def _differing(device, units, local):
         remote = [_digest(h) for h in device.hashes(first * BLOCK, units[j - 1] - first + 1)]
         found += [u for u in units[i:j] if remote[u - first] != _sha(local(u))]
         i = j
+        if log and len(units) * BLOCK >= 1 << 20:
+            log(_progress_line("Checked", i * BLOCK, len(units) * BLOCK))
     return found
 
 
@@ -464,11 +471,15 @@ def _image_units(image):
 
 
 def _write(device, local, units, log):
+    done, total = 0, len(units) * BLOCK
     for first, count in ranges(units):
         step = getattr(device, "write_units", WRITE_UNITS)  # a fast-write device takes bigger requests
         for start in range(first, first + count, step):
             n = min(step, first + count - start)
             device.write(start * BLOCK, b"".join(local(u) for u in range(start, start + n)))
+            done += n * BLOCK
+            if log and total >= 1 << 20:
+                log(_progress_line("Wrote", done, total))
 
 
 def install_image(device, image, log=print, label="services"):
@@ -479,11 +490,11 @@ def install_image(device, image, log=print, label="services"):
     stream, local = _image_units(image)
     with stream:
         log("Comparing Jibo's {} with 5x1's ({} MiB in use)…".format(label, len(used) * BLOCK >> 20))
-        differ = _differing(device, used, local)
+        differ = _differing(device, used, local, log)
         log("Writing {} MiB of changed blocks…".format(len(differ) * BLOCK >> 20))
         _write(device, local, differ, log)
         log("Checking every block of the new {}…".format(label))
-        if _differing(device, used, local):
+        if _differing(device, used, local, log):
             raise BenchError("Jibo's {} didn't read back as written. Run Mod Jibo again to finish it.".format(label))
     return {"status": "verified" if differ else "unchanged", "blocks": len(differ)}
 
@@ -550,11 +561,11 @@ def apply_edit(device, fs, before, lines, work, log=print, label="skills", again
         fresh = sorted(set(changed) - set(known))  # blocks that were free: harmless if a write stops here
         log("Writing {} MiB of new {}, then {} KiB of filesystem changes…".format(
             len(fresh) * BLOCK >> 20, label, len(known) * BLOCK >> 10))
-        _write(device, local, _differing(device, fresh, local), log)  # hashed first: the mailbox writes only blocks it has seen
+        _write(device, local, _differing(device, fresh, local, log), log)  # hashed first: the mailbox writes only blocks it has seen
         _write(device, local, [u for u in known if u], log)
         _write(device, local, [u for u in known if not u], log)  # the superblock last
         log("Checking every written block…")
-        if _differing(device, changed, local):
+        if _differing(device, changed, local, log):
             raise BenchError("The {} didn't read back as written. {} to finish.".format(label, again))
     fs.image.unlink()
     return {"status": "verified" if changed else "unchanged", "blocks": len(changed),
