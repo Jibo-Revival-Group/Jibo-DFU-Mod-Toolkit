@@ -89,6 +89,16 @@ class FileSource:
 
 # -- Just enough ext4 ----------------------------------------------------------------------------
 
+def _sparse(stream):
+    """Mark a new file sparse on Windows (elsewhere files are sparse anyway). Otherwise NTFS writes zeros up to
+    every far offset written, ~11 GB for skills, again after every reset. Best effort: not sparse still works."""
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        ctypes.windll.kernel32.DeviceIoControl(ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno())), 0x900C4,  # FSCTL_SET_SPARSE
+                                               None, 0, None, 0, ctypes.byref(ctypes.c_ulong()), None)
+
+
 class Ext4:
     """An ext4 partition read 4 KiB unit by unit through read(offset, length). Every unit read is kept
     (self.units, the original bytes) and, when image is given, also put into that sparse local image."""
@@ -97,7 +107,8 @@ class Ext4:
         self._read, self.size, self.units, self.image = read, size, {}, image and Path(image)
         if self.image:
             with self.image.open("wb") as stream:
-                stream.truncate(size)  # shortcut: not sparse on Windows (takes real disk space); mark it sparse if users run short
+                _sparse(stream)
+                stream.truncate(size)
         sb = self.get(1024, 1024)
         if struct.unpack_from("<H", sb, 0x38)[0] != 0xEF53:
             raise BenchError("This partition has no ext4 filesystem.")
@@ -130,17 +141,18 @@ class Ext4:
             data = self._read(first * BLOCK, count * BLOCK)
             if len(data) != count * BLOCK:
                 raise BenchError("Reading Jibo's partition returned {} bytes; expected {}.".format(len(data), count * BLOCK))
-            for i in range(count):
-                if first + i not in self.units:
-                    self.units[first + i] = data[i * BLOCK:(i + 1) * BLOCK]
-                    self._mirror(first + i)
+            new = [first + i for i in range(count) if first + i not in self.units]
+            for unit in new:
+                self.units[unit] = data[(unit - first) * BLOCK:(unit - first + 1) * BLOCK]
+            self._mirror(new)
         return self.units[index]
 
-    def _mirror(self, index):
-        if self.image:
+    def _mirror(self, indexes):
+        if self.image:  # one open per batch: on Windows each open and close is slow (Defender looks at it)
             with self.image.open("r+b") as stream:
-                stream.seek(index * BLOCK)
-                stream.write(self.units[index])
+                for index in indexes:
+                    stream.seek(index * BLOCK)
+                    stream.write(self.units[index])
 
     def get(self, offset, length):
         first, last = offset // BLOCK, (offset + length - 1) // BLOCK
@@ -280,8 +292,7 @@ class Ext4:
         with self.image.open("r+b") as stream:
             stream.truncate(0)
             stream.truncate(self.size)
-        for index in self.units:
-            self._mirror(index)
+        self._mirror(self.units)
 
     def changed(self):
         """Units of the local image that differ from what was read (unread units: from zeros)."""
