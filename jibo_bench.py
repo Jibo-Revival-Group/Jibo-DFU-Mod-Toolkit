@@ -147,6 +147,21 @@ class Ext4:
             self._mirror(new)
         return self.units[index]
 
+    def prefetch(self, indexes, most=16384):
+        """Read units a run at a time (at most 64 MiB a request): one request per unit costs ~0.2 s on Windows,
+        and debugfs can touch a few hundred thousand units BEep hadn't read."""
+        new = []
+        for first, count in ranges(u for u in indexes if u not in self.units):
+            for start in range(first, first + count, most):
+                n = min(most, first + count - start)
+                data = self._read(start * BLOCK, n * BLOCK)
+                if len(data) != n * BLOCK:
+                    raise BenchError("Reading Jibo's partition returned {} bytes; expected {}.".format(len(data), n * BLOCK))
+                for i in range(n):
+                    self.units[start + i] = data[i * BLOCK:(i + 1) * BLOCK]
+                new += range(start, start + n)
+        self._mirror(new)
+
     def _mirror(self, indexes):
         if self.image:  # one open per batch: on Windows each open and close is slow (Defender looks at it)
             with self.image.open("r+b") as stream:
@@ -548,8 +563,7 @@ def apply_edit(device, fs, before, lines, work, log=print, label="skills", again
         unread = [u for u in changed if u not in fs.units and u in before]
         if not unread:
             break
-        for unit in unread:
-            fs.unit(unit)
+        fs.prefetch(unread)
         fs.reset()
     else:
         raise BenchError("BEep couldn't plan the {} change safely, so nothing was written.".format(label))

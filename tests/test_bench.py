@@ -280,6 +280,18 @@ class SkillsEditTests(unittest.TestCase):
         self.assertEqual(len(device.written_units()), result["blocks"])
         self.assertTrue((self.work / "edit/rollback-blocks.bin").is_file())
 
+    def test_prefetch_reads_each_run_once_and_mirrors_it(self):
+        device = FakeDevice(self.robot)
+        fs = bench.Ext4(device.read, self.size, self.work / "sparse.img")
+        device.reads.clear()
+        wanted = list(range(5000, 5600)) + [7000, 7001, 9000]
+        fs.prefetch(wanted, most=256)
+        self.assertEqual(len(device.reads), 5)  # 600 units in 256-unit requests, then two more runs
+        image, robot = (self.work / "sparse.img").read_bytes(), self.robot.read_bytes()
+        for unit in wanted:
+            self.assertEqual(fs.units[unit], robot[unit * bench.BLOCK:(unit + 1) * bench.BLOCK])
+            self.assertEqual(image[unit * bench.BLOCK:(unit + 1) * bench.BLOCK], fs.units[unit])
+
     def test_from_the_backup_jibo_is_only_asked_for_hashes(self):
         backup = self.work / "backup-skills.img"
         shutil.copyfile(self.robot, backup)
