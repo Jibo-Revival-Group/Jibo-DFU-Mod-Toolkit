@@ -67,7 +67,7 @@ new file mode 100644
 index 0000000..08dd369
 --- /dev/null
 +++ b/drivers/dfu/jibo_fast_read.c
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,292 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +/*
 + * Jibo fast read/write: stream a sector range of one allow-listed GPT partition
@@ -146,6 +146,38 @@ index 0000000..08dd369
 +	return 0;
 +}
 +
++/*
++ * Each check above is ~255 GPT reads, ~175 ms on the robot, once per request. The GPT can't
++ * change while the loader runs (its sectors are read-only here, the DFU list is built from it
++ * once), so each partition that passed is remembered; at most the six allow-listed names.
++ */
++#define JFR_NAMES 6
++static struct {
++	struct blk_desc *dev;
++	disk_partition_t part;
++} jfr_parts[JFR_NAMES];
++
++static int jfr_partition_once(struct blk_desc *dev, const char *label,
++			      disk_partition_t *part)
++{
++	int i;
++
++	for (i = 0; i < JFR_NAMES && jfr_parts[i].dev; ++i) {
++		if (jfr_parts[i].dev == dev &&
++		    !strcmp((char *)jfr_parts[i].part.name, label)) {
++			*part = jfr_parts[i].part;
++			return 0;
++		}
++	}
++	if (jfr_partition(dev, label, part))
++		return -1;
++	if (i < JFR_NAMES) {
++		jfr_parts[i].dev = dev;
++		jfr_parts[i].part = *part;
++	}
++	return 0;
++}
++
 +void jibo_fast_read_start(struct jibo_fast_read *s, struct blk_desc *dev,
 +			  const u8 *request, unsigned int request_len)
 +{
@@ -172,7 +204,7 @@ index 0000000..08dd369
 +	memcpy(label, request + 16, sizeof(label));
 +	start = get_unaligned_le64(request + 32);
 +	count = get_unaligned_le64(request + 40);
-+	if (!jfr_name_ok(label, s->write) || jfr_partition(dev, label, &part)) {
++	if (!jfr_name_ok(label, s->write) || jfr_partition_once(dev, label, &part)) {
 +		s->status = JFR_STATUS_PARTITION;
 +		return;
 +	}

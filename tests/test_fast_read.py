@@ -349,6 +349,26 @@ class LoaderCodeMatchesTheModelTests(unittest.TestCase):
         self.assertEqual(kinds, [(fast.READY, 0), (fast.ERROR, 7), (fast.ERROR, 8), (fast.DATA, 0), (fast.END, 0)])
         self.assertEqual(bytes(runner.disk), bytes(model.disk))
 
+    def test_the_gpt_is_checked_once_per_partition_not_per_request(self):
+        runner, model = self.runner(), Model(make_disk(), TABLE)
+        requests = [fast.request("var", 0, 8, 1), fast.request("var", 8, 8, 2), fast.request("skills", 0, 8, 3),
+                    fast.request("var", 0, 1, 4, fast.WRITE_REQUEST_MAGIC), fast.request("skills", 8, 8, 5)]
+        reads = []
+        for request in requests:
+            self.assertEqual(drain(runner, request), drain(model, request))
+            reads.append(runner.lib.harness_part_reads())
+        # var's first check walks the table; later var and skills requests reuse what passed.
+        self.assertGreater(reads[0], 0)
+        self.assertEqual(reads[1], reads[0])
+        self.assertGreater(reads[2], reads[1])
+        self.assertEqual(reads[4], reads[2])
+        # A partition that failed the checks is looked up again (and refused again).
+        refused = fast.request("rootfsA", 0, 1, 6)
+        for _ in range(2):
+            before = runner.lib.harness_part_reads()
+            self.assertEqual(drain(runner, refused), drain(model, refused))
+            self.assertGreater(runner.lib.harness_part_reads(), before)
+
     def test_a_new_request_replaces_the_stream(self):
         runner = self.runner()
         runner.start(fast.request("var", 0, 1290, 1))

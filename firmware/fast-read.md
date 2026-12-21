@@ -27,6 +27,14 @@ unchanged (8-bit SDR, 48 MHz).
   The 384 KiB of write buffers moved malloc to 12 KiB above a 1 MiB boundary and put the whole
   stack in uncached memory. The patch backports upstream's `reserve_noncached` in `board_f.c`.
 
+- Per request (~175 ms before the first chunk, measured on Windows and Linux alike, whatever the size):
+  the range check looked the partition up with `part_get_info` for all 128 GPT slots, twice (name, then
+  overlap), and U-Boot's `part_get_info_efi` reads and CRC-checks the whole GPT (header + 16 KiB of
+  entries) on every call: ~255 GPT reads per request. Since cand5 a partition that passed is
+  remembered for the loader's run (the GPT's sectors are read-only in this loader and the DFU list is
+  built from it once), so only the first request per partition pays. The harness counts the lookups
+  (`test_the_gpt_is_checked_once_per_partition_not_per_request`: 255 then 0, was 255 every request).
+
 ## Interface
 
 - Class 0xFF (vendor), subclass 0x4A, protocol 0x46, string `jibo-fast-read-v1`, one bulk IN and one

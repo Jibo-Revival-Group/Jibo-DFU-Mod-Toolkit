@@ -1,0 +1,9 @@
+{
+ "kind": "experimental-file-rpc-loader",
+ "source_commit": "bca770a + firmware/block-rpc.patch + firmware/fast-read.patch (recovery served, bulk writes of up to 16 x 128 KiB per eMMC write into static 2 MiB buffers, no 1 ms tegra_mmc wait, reserve_noncached, each partition checked against the GPT once per loader run instead of per request) + firmware/winusb.patch; scripts/build_loader.py --file-level-candidate --dfu-queue-candidate --block-rpc-candidate --fast-read-candidate --winusb-candidate",
+ "size_bytes": 441520,
+ "sha256": "577d1ff866521cfacbcbdd286be8a6bf1c7ed402b173f175242bcb587df6c4f3",
+ "toolchain": "arm-none-eabi-gcc 4.9.3 20150529 (GNU Tools for ARM Embedded 4.9-2015q3, binutils 2.24), dtc 1.4.1, through a fake Buildroot host dir; the same GCC version as the pinned Buildroot 2015.11 toolchain but not byte-identical to it",
+ "hardware_tested": false,
+ "hardware_test": "none yet (cand5). Built 2026-12-21; the same toolchain rebuilt cand4 (f4585026...) byte for byte from the previous patch, and scripts/stage2_emulate.py says COMPLETE with this stage-2."
+}

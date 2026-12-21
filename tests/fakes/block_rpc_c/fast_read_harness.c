@@ -11,7 +11,7 @@ static void (*sha_finish)(unsigned char *);
 static u8 *disk;
 static lbaint_t fail_sector;
 static disk_partition_t table[16];
-static int parts;
+static int parts, part_reads;
 static struct blk_desc dev;
 static struct jibo_fast_read stream;
 
@@ -32,6 +32,7 @@ void harness_partition(const char *name, lbaint_t start, lbaint_t size)
 
 int part_get_info(struct blk_desc *d, int part, disk_partition_t *info)
 {
+	part_reads++;	/* on the robot each call reads and checks the whole GPT */
 	if (part < 1 || part > parts)
 		return -1;
 	*info = table[part - 1];
@@ -74,3 +75,4 @@ unsigned long blk_dwrite(struct blk_desc *d, lbaint_t start, lbaint_t count, con
 void harness_start(const u8 *request, unsigned int len) { jibo_fast_read_start(&stream, &dev, request, len); }
 unsigned int harness_next(u8 *buf) { return jibo_fast_read_next(&stream, buf); }
 void harness_write(const u8 *buf, unsigned int len) { jibo_fast_write_chunk(&stream, buf, len); }
+int harness_part_reads(void) { return part_reads; }

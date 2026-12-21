@@ -147,6 +147,10 @@ during eMMC DMA, bulk writes, `reserve_noncached()`): 441,504 bytes, `53564bd6�
 (CPU USB port) fast read 29-30 MiB/s, fast write 17-23 MiB/s, identical rewrites verified. Replaced by cand4: write chunks of up to 16 x 128 KiB (request byte 48) in three static 2 MiB
 buffers (malloc can't hold them: dfu_mmc's 32 MiB file buffer leaves under 4 MiB of the pool, so cand3's memalign
 failed and the fast interface was missing): 441,504 bytes, `f4585026…`, stage-2 `df6323a9…`; on a robot fast write 26-28
-MiB/s per 128 MiB, 21.8 MiB/s for 1 GiB, identical rewrites verified. `assets/shipping-gcc49-control/` is the shipping stack with the same toolchain
+MiB/s per 128 MiB, 21.8 MiB/s for 1 GiB, identical rewrites verified. `assets/gpt-once-candidate/` (cand5, NOT on a robot yet, not the default) is cand4 plus the fast read checking
+each partition against the GPT once per loader run instead of ~255 GPT reads per request (fast-read.md): 441,520
+bytes, `577d1ff8…`, stage-2 `fd287d25…` (`stage2_emulate.py` COMPLETE). Same build line as cand4; that toolchain
+rebuilt cand4 byte for byte from the previous patch. Robot test: load it, time a 4 KiB fast read (cand4 ~0.2 s).
+`assets/shipping-gcc49-control/` is the shipping stack with the same toolchain
 (432,176 bytes, `b4ab17c9…`, stage-2 `53478890…`), a control that separates toolchain problems from
 patch problems. Neither is byte-identical to a Buildroot build.
