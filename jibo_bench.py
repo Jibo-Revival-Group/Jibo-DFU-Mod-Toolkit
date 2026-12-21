@@ -615,14 +615,15 @@ def write_order(sources):
 
 def edit_var(source, destination, ssid, password=None, open_network=False, endpoint=OTA_ENDPOINT):
     """One var copy with: mode oobe (every robot, so 5x1's setup skill runs on his first boot); the Wi-Fi
-    network; credentials.json pointed at BEaker (keys kept, local keys when missing, like PM step 6);
+    network (none given: saved networks stay as they are and his setup screens ask); credentials.json pointed at BEaker (keys kept, local keys when missing, like PM step 6);
     no queued update; and no Phoenix server names in /etc/hosts. Everything else on var stays as it was."""
     destination = Path(destination)
     previous = images.inspect_var(source)["mode"]
     mode = "oobe"
     middle = destination.with_name(destination.name + ".mode-wifi")
     middle.unlink(missing_ok=True)
-    edit = images.edit_mode_wifi(source, middle, mode, ssid, password, open_network)
+    edit = images.edit_mode_wifi(source, middle, mode, ssid, password, open_network) if ssid else \
+        images.edit_mode(source, middle, mode)
     try:
         _, destination, _ = images._copy_for_edit(middle, destination)
     finally:
@@ -630,6 +631,9 @@ def edit_var(source, destination, ssid, password=None, open_network=False, endpo
     try:
         temp = destination.with_name(destination.name + ".work")
         temp.mkdir(exist_ok=True)
+        if not ssid:  # the stock Wi-Fi startup fixes a network edit also makes
+            radio, hook, _ = images._adjust_stock_wifi_startup(destination, temp, compact=True)
+            edit.update(rtm2_wifi_startup_adjusted=radio, wifi_server_check_hook_added=hook)
         raw = images._extract(destination, CREDENTIALS, temp / "credentials", optional=True)
         content, new_keys = credentials(raw, endpoint)
         if raw is None:

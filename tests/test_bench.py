@@ -466,6 +466,16 @@ class VarEditTests(unittest.TestCase):
                 self.assertEqual(json.loads(self.get(edited, images.VAR_MODE_PATH))["mode"], "oobe")
                 self.assertIn(b"ssid=" + b"Home".hex().encode(), self.get(edited, images.VAR_WIFI_PATH))
 
+    def test_no_network_leaves_saved_networks_alone_but_still_fixes_stock_wifi_startup(self):
+        var = self.make_var("normal", b"{}")
+        edited = self.work / "edited.ext4"
+        result = bench.edit_var(var, edited, "")
+        self.assertEqual((result["mode"], result["wifi_startup_fixed"]), ("oobe", True))
+        self.assertEqual(json.loads(self.get(edited, images.VAR_MODE_PATH))["mode"], "oobe")
+        self.assertIsNone(self.get(edited, images.VAR_WIFI_PATH))
+        self.assertNotEqual(self.get(edited, images.VAR_INTERFACES_PATH), self.STOCK)
+        self.assertEqual(fsck(edited).returncode, 0)
+
 
     def test_phoenix_server_names_are_taken_out_of_hosts(self):
         hosts = (b"127.0.0.1 localhost\n# superseded by phoenix-repoint: 10.0.0.9 api.jibo.com\n"
