@@ -1,7 +1,7 @@
 {
   "kind": "shofel-entry-arm-payloads",
   "shofel_commit": "31ac3a260c8a1501869aff6690b3b9ad4904ef58",
-  "patch_sha256": "c4e5fe3e2658648a613153a0e6fc9e8454715863c2cf1630d95afddb4481ce2b",
+  "patch_sha256": "0b6d4c7751a2ca90f16730439a66dc5a8793d750dbe5029d4d1e690edd392ba0",
   "loader_sha256": "252b0d6ca6550e3478ebc94d0747ce78e2f5edc19a2ad97160ac3317a3e846d4",
   "files_sha256": {
     "intermezzo.bin": "c1989c4f459d4c1be6906548a4846997ca4f8b9b46dedeaf77e2b25068045bcc",

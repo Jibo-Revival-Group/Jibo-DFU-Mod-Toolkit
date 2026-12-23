@@ -3549,7 +3549,7 @@ index 41601b7..3fe2be0 100644
 +    else
 +        result = EMMC_BOOT0_RESULT_OK;
 +
-+restore:
++restore:;  /* GCC before 11 wants a statement after a label */
 +    /* Try restoring even when CMD6 reported an error: the card may have
 +     * accepted the switch before the host observed a transport failure. */
 +    int switch_back = switch_partition_config(original);
