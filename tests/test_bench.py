@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -209,6 +210,7 @@ class ServicesImageTests(unittest.TestCase):
 @unittest.skipUnless(TOOLS, "ext4 tools are required")
 class SkillsEditTests(unittest.TestCase):
     """BEam onto a small fake skills partition that has memories, photos and another skill."""
+    extra = ()  # more mke2fs options
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -238,7 +240,7 @@ class SkillsEditTests(unittest.TestCase):
         self.size = 96 * MIB
         self.robot = self.work / "skills.img"
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-O", bench.FEATURES, "-b", "1024", "-I", "128",
-                        "-i", "4096", "-d", str(tree), str(self.robot), str(self.size // 1024)], check=True)
+                        "-i", "4096", *self.extra, "-d", str(tree), str(self.robot), str(self.size // 1024)], check=True)
         fill_free(self.robot)
         self.be = [("index.html", b"5x1 be", 0o644), ("node_modules/jibo/lib/jibo.js", os.urandom(40000), 0o640)] + [
             ("node_modules/n{}/f.js".format(i), os.urandom(3000), 0o644) for i in range(200)]
@@ -273,7 +275,7 @@ class SkillsEditTests(unittest.TestCase):
         self.assertEqual(result["status"], "verified")
         self.check_robot()
         read = sum(length for _, length in device.reads)
-        self.assertLess(read, self.size // 4)  # only metadata and what the edit touches
+        self.assertLess(read, self.size // (2 if self.extra else 4))  # only metadata and what the edit touches
         after = self.robot.read_bytes()
         differ = {u for u in range(self.size // 4096) if after[u * 4096:(u + 1) * 4096] != before[u * 4096:(u + 1) * 4096]}
         self.assertTrue(differ <= device.written_units())
@@ -325,6 +327,45 @@ class SkillsEditTests(unittest.TestCase):
         with self.assertRaisesRegex(bench.BenchError, "shut down cleanly"):
             bench.replace_folders(device, self.size, self.packages, self.work / "edit", log=lambda line: None)
         self.assertEqual(device.writes, [])
+
+
+META_BG = ("-O", "meta_bg", "-g", "1024")  # 1 MiB groups: several runs of descriptors in a small image
+
+
+class MetaBgSkillsEditTests(SkillsEditTests):
+    """The same edits on a META_BG partition (some Jibos' factory layout)."""
+    extra = META_BG
+
+    def test_the_image_really_spreads_its_descriptors(self):
+        fs = bench.Ext4(bench.FileSource(self.robot).read, self.size)
+        self.assertTrue(fs.incompat & 0x10)
+        self.assertGreater(fs.groups, 2 * fs.per_desc_block)
+
+
+@unittest.skipUnless(TOOLS and shutil.which("dumpe2fs"), "ext4 tools are required")
+class DescriptorTests(unittest.TestCase):
+    def test_groups_and_used_blocks_match_dumpe2fs_in_every_layout(self):
+        for block in ("1024", "4096"):
+            for options in ("none", "none,meta_bg", "none,sparse_super,meta_bg", "none,extent,uninit_bg,meta_bg",
+                            "none,sparse_super,resize_inode", "none,extent,64bit,sparse_super,meta_bg"):
+                with self.subTest(block=block, options=options), tempfile.TemporaryDirectory() as work:
+                    image, count = Path(work) / "fs.img", 160 * 1024
+                    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-O", options, "-b", block, "-g", "1024", "-N", "9000",
+                                    str(image), str(count)], check=True, capture_output=True)
+                    fs = bench.Ext4(bench.FileSource(image).read, image.stat().st_size)
+                    text = subprocess.run(["dumpe2fs", str(image)], capture_output=True, text=True, check=True).stdout
+                    found = [tuple(int(re.search(name + r" at (\d+)", part).group(1))
+                                   for name in ("Block bitmap", "Inode bitmap", "Inode table"))
+                             for part in re.split(r"\nGroup \d+: ", text)[1:]]
+                    self.assertGreater(len(found), 2 * fs.per_desc_block if block == "1024" else 100)
+                    self.assertEqual([fs.group(g)[:3] for g in range(fs.groups)], found)
+                    used, free = set(), re.findall(r"  Free blocks: (.*)", text)
+                    for spans in free:
+                        for span in filter(None, spans.split(", ")):
+                            low, _, high = span.partition("-")
+                            used.update(range(int(low), int(high or low) + 1))
+                    want = {b * fs.bs // bench.BLOCK for b in range(fs.first_data, fs.blocks_count) if b not in used} | {0}
+                    self.assertEqual(fs.allocated(), want)
 
 
 @unittest.skipUnless(TOOLS, "ext4 tools are required")

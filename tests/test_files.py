@@ -26,7 +26,7 @@ MIB = 1024 * 1024
 OTHER = b"OTHER-FILE-DATA!"  # every byte of every file that isn't part of a personal backup
 
 
-def build_robot(work, block_size, size=64 * MIB):
+def build_robot(work, block_size, size=64 * MIB, extra=()):
     tree = work / "tree"
     personal = {
         "jibo/Knowledge/people/owner.json": b'{"name": "Zane"}',
@@ -55,7 +55,7 @@ def build_robot(work, block_size, size=64 * MIB):
         os.utime(path, (1_700_000_000 + number, 1_700_000_000 + number), follow_symlinks=False)
     robot = work / "skills.img"
     subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-O", bench.FEATURES, "-b", str(block_size), "-I", "128",
-                    "-i", "8192", "-d", str(tree), str(robot), str(size // block_size)], check=True)
+                    "-i", "8192", *extra, "-d", str(tree), str(robot), str(size // block_size)], check=True)
     fill_free(robot)
     return tree, robot, size
 
@@ -109,10 +109,11 @@ class CaptureTests(unittest.TestCase):
         self.work = Path(temp.name)
 
     def test_the_backup_holds_every_personal_file_exactly_and_reads_no_other_file(self):
-        for block_size in (4096, 1024):
-            with self.subTest(block_size=block_size):
-                work = self.work / str(block_size)
-                tree, robot, size = build_robot(work, block_size)
+        meta_bg = ("-O", "meta_bg", "-g", "1024")  # some Jibos' factory layout
+        for block_size, extra in ((4096, ()), (1024, ()), (1024, meta_bg)):
+            with self.subTest(block_size=block_size, extra=extra):
+                work = self.work / (str(block_size) + "-" + str(len(extra)))
+                tree, robot, size = build_robot(work, block_size, extra=extra)
                 device = FakeDevice(robot)
                 reader, counts = saved_backup(work, robot, size, device)
                 saved = reader.file_sets["skills"]
@@ -158,11 +159,13 @@ class CaptureTests(unittest.TestCase):
 
 @unittest.skipUnless(TOOLS, "ext4 tools are required")
 class RestoreTests(unittest.TestCase):
+    extra = ()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
-        self.tree, self.robot, self.size = build_robot(self.work, 1024)
+        self.tree, self.robot, self.size = build_robot(self.work, 1024, extra=self.extra)
         self.reader, _ = saved_backup(self.work, self.robot, self.size)
         self.saved = self.reader.file_sets["skills"]
 
@@ -226,6 +229,10 @@ class RestoreTests(unittest.TestCase):
             files.restore(device, self.size, self.saved, j5b.Reader(self.reader.path).file_chunks,
                           self.work / "restore", log=lambda line: None)
         self.assertEqual((device.writes, self.robot.read_bytes() == snapshot), ([], True))
+
+
+class MetaBgRestoreTests(RestoreTests):
+    extra = ("-O", "meta_bg", "-g", "1024")
 
 
 class FormatTests(unittest.TestCase):

@@ -127,10 +127,11 @@ class Ext4:
         self.bs = 1024 << log_size
         if self.bs > BLOCK or not self.per_group or self.desc_size < 32 or self.blocks_count * self.bs > size:
             raise BenchError("This partition's ext4 filesystem has a layout BEep doesn't know.")
-        if self.incompat & 0x10:  # META_BG moves the group descriptors
-            raise BenchError("This partition's ext4 filesystem uses meta_bg, which BEep doesn't edit.")
         self.groups = (self.blocks_count - self.first_data + self.per_group - 1) // self.per_group
         self.gdt_blocks = -(-self.groups * self.desc_size // self.bs)
+        self.per_desc_block = self.bs // self.desc_size
+        if self.incompat & 0x10:  # META_BG: only the first descriptor blocks sit after the superblock (see _descriptors)
+            self.gdt_blocks = min(self.gdt_blocks, struct.unpack_from("<I", sb, 0x104)[0])
         self.itable_blocks = -(-self.inodes_per_group * self.inode_size // self.bs)
 
     # reading
@@ -177,8 +178,20 @@ class Ext4:
     def block(self, number):
         return self.get(number * self.bs, self.bs)
 
+    def _super(self, index):
+        return _has_super(index, bool(self.ro_compat & 0x1))
+
+    def _descriptors(self, index):
+        """The block holding group index's descriptor: after the superblock, or with META_BG (some Jibos' factory
+        partitions) in the first group of its own run of groups."""
+        run = index // self.per_desc_block
+        if not self.incompat & 0x10 or run < self.gdt_blocks:
+            return self.first_data + 1 + run
+        first = run * self.per_desc_block
+        return self.first_data + first * self.per_group + self._super(first)
+
     def group(self, index):
-        desc = self.get((self.first_data + 1) * self.bs + index * self.desc_size, self.desc_size)
+        desc = self.get(self._descriptors(index) * self.bs + index % self.per_desc_block * self.desc_size, self.desc_size)
         block_bitmap, inode_bitmap, inode_table = struct.unpack_from("<III", desc, 0)
         if self.desc_size >= 64:
             hi = struct.unpack_from("<III", desc, 0x20)
@@ -194,8 +207,11 @@ class Ext4:
             block_bitmap, inode_bitmap, inode_table, flags = self.group(index)
             start = self.first_data + index * self.per_group
             meta = [block_bitmap, inode_bitmap, *range(inode_table, inode_table + self.itable_blocks)]
-            if _has_super(index, bool(self.ro_compat & 0x1)):
+            if self._super(index):
                 meta += range(start, start + 1 + self.gdt_blocks + self.reserved_gdt)
+            if self.incompat & 0x10 and index // self.per_desc_block >= self.gdt_blocks and \
+                    index % self.per_desc_block in (0, 1, self.per_desc_block - 1):  # a run's descriptors and their two copies
+                meta.append(start + self._super(index))
             used.update(unit(b) for b in meta)
             if flags & 0x2:  # BLOCK_UNINIT: only its metadata is in use
                 continue
@@ -299,7 +315,7 @@ class Ext4:
         """Refuse a filesystem that isn't cleanly unmounted or uses features this edit doesn't handle."""
         if not self.state & 1 or self.state & 2 or self.incompat & 0x4 or self.last_orphan:
             raise BenchError("Jibo's skills partition wasn't shut down cleanly, so BEep won't edit it.")
-        if self.incompat & ~(0x2 | 0x40 | 0x80 | 0x200):
+        if self.incompat & ~(0x2 | 0x10 | 0x40 | 0x80 | 0x200):
             raise BenchError("Jibo's skills partition uses ext4 features BEep doesn't edit.")
 
     def reset(self):
