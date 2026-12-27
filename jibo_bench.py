@@ -264,11 +264,12 @@ class Ext4:
         return found
 
     def entries(self, raw):
-        found, wide_names = [], not self.incompat & 0x2  # without filetype the name length is 16 bits
+        found = []
         for number in self.blocks(raw):
             data, pos = self.block(number), 0
             while pos + 8 <= len(data):
-                ino, rec_len, name_len = struct.unpack_from("<IHH" if wide_names else "<IHB", data, pos)
+                # One length byte, like the kernel: without filetype the next byte can be left over from a reused block.
+                ino, rec_len, name_len = struct.unpack_from("<IHB", data, pos)
                 if rec_len < 8:
                     raise BenchError("A folder on Jibo is damaged, so BEep won't edit this partition.")
                 name = data[pos + 8:pos + 8 + name_len]

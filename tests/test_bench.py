@@ -282,6 +282,23 @@ class SkillsEditTests(unittest.TestCase):
         self.assertEqual(len(device.written_units()), result["blocks"])
         self.assertTrue((self.work / "edit/rollback-blocks.bin").is_file())
 
+    def test_a_stray_byte_after_a_name_length_is_ignored_like_jibos_kernel_does(self):
+        """Without the filetype feature, a folder the kernel makes in a reused block keeps an old byte there in "..".
+        It must not become part of the name's length."""
+        fs = bench.Ext4(bench.FileSource(self.robot).read, self.size)
+        folders, seen = [2], []
+        for number in folders:  # grows while it runs
+            seen.append(fs.blocks(fs.inode(number))[0] * fs.bs + 12 + 7)
+            folders += [ino for _, ino in fs.entries(fs.inode(number)) if fs.inode(ino)[1] >> 4 == 4]
+        with self.robot.open("r+b") as stream:
+            for at in seen:
+                stream.seek(at)
+                stream.write(b"o")
+        self.assertIn("'..' in /jibo/Jibo/Skills/@be/be ", fsck(self.robot).stdout)
+        bench.replace_folders(FakeDevice(self.robot), self.size, self.packages, self.work / "edit", log=lambda line: None)
+        subprocess.run(["e2fsck", "-fp", str(self.robot)], capture_output=True)  # clears the byte in the folders that stay
+        self.check_robot()
+
     def test_prefetch_reads_each_run_once_and_mirrors_it(self):
         device = FakeDevice(self.robot)
         fs = bench.Ext4(device.read, self.size, self.work / "sparse.img")
