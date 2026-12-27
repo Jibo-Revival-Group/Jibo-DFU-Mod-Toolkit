@@ -137,6 +137,48 @@ def write_chunk(tag, offset, data, length=None, size=fast.CHUNK):
     return head + data + bytes(size - len(data))
 
 
+class Gadget:
+    """The loader's USB side too (f_jibo_fast_read.c), packet by packet. fault(packets) damages one write chunk's packets."""
+
+    def __init__(self, directory, disk, fault, fail_sector=None):
+        self.stream = CRunner(directory, disk, TABLE, fail_sector)
+        patch_text = (ROOT / "firmware/fast-read.patch").read_text()
+        body = patch_text.split("+++ b/drivers/usb/gadget/f_jibo_fast_read.c\n", 1)[1].split("\ndiff --git", 1)[0]
+        text = "\n".join(line[1:] for line in body.splitlines()[1:]) + "\n"
+        for name in ("malloc.h", "mmc.h", "linux/usb/ch9.h", "linux/usb/gadget.h", "linux/usb/composite.h"):
+            text = text.replace("#include <{}>\n".format(name), "")
+        (Path(directory) / "f_jibo_fast_read.c").write_text(text)
+        library = Path(directory) / "gadget.so"
+        subprocess.run([HOST_CC, "-shared", "-fPIC", "-O1", "-w", "-I", str(STUBS), "-I", str(directory), "-o", str(library),
+                        str(STUBS / "fast_write_gadget.c"), str(Path(directory) / "jibo_fast_read.c")],
+                       check=True, capture_output=True)
+        self.lib, self.disk = ctypes.CDLL(str(library)), self.stream.disk
+        self.lib.harness_init(*self.stream.callbacks, self.disk, ctypes.c_ulonglong(len(disk) // 512),
+                              ctypes.c_ulonglong(NO_FAIL if fail_sector is None else fail_sector))
+        for name, start, size in TABLE:
+            self.lib.harness_partition(name.encode(), ctypes.c_ulonglong(start), ctypes.c_ulonglong(size))
+        assert not self.lib.gadget_begin()
+        self.fault, self.chunks, self.starts = fault, 0, 0
+        self.buffer = ctypes.create_string_buffer(fast.HEADER.size + fast.CHUNK)
+
+    def start(self, request):
+        self.starts += 1
+        self.packets([request])
+
+    def write(self, chunk):
+        packets = [chunk[at:at + 512] for at in range(0, len(chunk), 512)]
+        self.chunks += 1
+        self.packets(self.fault(packets) if self.chunks == 3 else packets)
+
+    def packets(self, packets):
+        for packet in packets:
+            assert self.lib.gadget_out(packet, len(packet)), "Jibo stopped taking data"
+
+    def next(self):
+        length = self.lib.gadget_in(self.buffer)
+        return self.buffer.raw[:length] if length else None
+
+
 class CRunner:
     """drivers/dfu/jibo_fast_read.c taken straight out of firmware/fast-read.patch, built for the host."""
 
@@ -579,6 +621,28 @@ class HostTests(unittest.TestCase):
                 self.assertEqual(seen[-1], len(data))
                 self.assertEqual({len(r) for r in lib.requests[1:]}, {64 + (units or 1) * fast.CHUNK})
                 self.assertTrue(lib.idle())
+
+    @unittest.skipUnless(HOST_CC, "a host C compiler is required")
+    def test_a_damaged_write_is_sent_again_and_lands_whole(self):
+        faults = {"packet lost": lambda p: p[:9] + p[10:], "end lost": lambda p: p[:-1], "cut in two": lambda p: p[:9] + [b"x"] + p[9:],
+                  "header damaged": lambda p: [bytes(512)] + p[1:], "chunk lost": lambda p: []}
+        data = bytes((i * 7 + 3) % 256 for i in range(1290 * 512))
+        for label, fault in faults.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp, patch.object(fast, "WRITE_UNITS", 0), \
+                    patch("builtins.print"):
+                gadget = Gadget(temp, make_disk(), fault)
+                digest, _data, _seen = self.write(FastReadLibusb(gadget), data=data)
+                self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+                expected = make_disk()
+                expected[200 * 512:1490 * 512] = data
+                self.assertEqual(bytes(gadget.disk), bytes(expected))  # nothing outside the range either
+                self.assertGreater(gadget.starts, 1)
+
+    @unittest.skipUnless(HOST_CC, "a host C compiler is required")
+    def test_an_emmc_error_is_not_written_over_and_reports_the_first_error(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(fast, "WRITE_UNITS", 0), patch("builtins.print"):
+            with self.assertRaisesRegex(fast.FastReadError, "storage reported"):
+                self.write(FastReadLibusb(Gadget(temp, make_disk(), lambda p: p, fail_sector=800)))
 
     def test_write_failures(self):
         old = Model(make_disk(), TABLE)

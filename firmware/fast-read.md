@@ -89,7 +89,9 @@ bytes or a `'zero'` length, in order; the return value is the SHA-256 hex) and
 `write_partition(port, name, start_block, count, source, progress=None)` (reads `source.read()` in
 order). Four bulk transfers stay queued through `jibo_dfu_libusb.LibusbDevice` (UsbDk on Windows). Any
 mismatch, gap, short or failed transfer raises `FastReadError`; `FastReadUnavailable` (a subclass) is
-raised only before anything reached the sink or eMMC, so callers can fall back to DFU.
+raised only before anything reached the sink or eMMC, so callers can fall back to DFU. A write that fails
+partway is sent again from its start, up to four times in all and then one chunk at a time; the loader
+takes a new request once the failed stream's queued chunks have drained.
 
 ## Tests
 

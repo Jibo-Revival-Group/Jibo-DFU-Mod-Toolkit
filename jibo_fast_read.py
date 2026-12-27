@@ -6,7 +6,8 @@ partition through ``sink`` and returns the SHA-256 that both Jibo and this compu
 ``write_partition`` writes a range from a file object and returns the SHA-256 both sides computed over
 what was written (callers still read it back). Blocks are 512-byte sectors, so whole partitions are
 always reachable. ``FastReadUnavailable`` is raised only before anything reached ``sink`` (or eMMC), so
-callers can fall back to DFU. After a ``FastReadError`` from a write, reload the loader.
+callers can fall back to DFU. A write that fails partway is sent again from its start before it raises
+``FastReadError``; after that error, reload the loader.
 """
 import collections
 import ctypes
@@ -27,6 +28,7 @@ BLOCK = 512
 CHUNK = 128 * 1024
 DEPTH = 4                         # bulk IN transfers in flight
 WRITE_UNITS = 8                   # write chunks of 8 read chunks (1 MiB): one eMMC write each (loader max 16)
+WRITE_TRIES = 4                   # sends of one write range before giving up
 MAX_STALE = 16                    # leftover chunks of an abandoned stream skipped before ours starts
 REQUEST = struct.Struct("<8sII16sQQB15x")
 HEADER = struct.Struct("<4sBBxxIIQ32s8x")
@@ -129,7 +131,21 @@ def write_partition(port, name, start_block, count, source, progress=None):
         raise FastReadUnavailable("Fast write only serves: " + ", ".join(WRITE_PARTITIONS))
     if not (isinstance(start_block, int) and isinstance(count, int) and start_block >= 0 and count > 0):
         raise ValueError("Fast write needs a non-negative start block and a positive count.")
-    return _open(port, lambda stream: stream.write(name, start_block, count, source, progress))
+    begin, first_error = source.tell(), None
+    for attempt in range(WRITE_TRIES):
+        source.seek(begin)
+        try:
+            # Again after a transfer Jibo got damaged or out of order: the same range is safe to rewrite, one chunk
+            # in flight at a time so none can overtake another. After an eMMC error the loader refuses (status 8).
+            return _open(port, lambda stream: stream.write(name, start_block, count, source, progress,
+                                                           1 if attempt else DEPTH))
+        except FastReadError as exc:
+            if first_error is None and isinstance(exc, FastReadUnavailable):
+                raise  # nothing was written yet
+            first_error = first_error or exc
+            if attempt + 1 < WRITE_TRIES:
+                print("Part of a write didn't reach Jibo intact ({}). Sending it again…".format(exc), flush=True)
+    raise first_error
 
 
 class _Stream:
@@ -240,7 +256,7 @@ class _Stream:
                 raise FastReadError("The fast write got a chunk that isn't part of this request.")
             stale += 1
 
-    def write(self, name, start_block, count, source, progress):
+    def write(self, name, start_block, count, source, progress, depth=DEPTH):
         tag = secrets.randbits(32)
         try:
             self._submit(self.ep_out, request(name, start_block, count, tag, WRITE_REQUEST_MAGIC, WRITE_UNITS))
@@ -262,7 +278,7 @@ class _Stream:
         free = []  # completed chunk transfers, reused so memory stays at DEPTH chunks, not the whole write
         try:
             while offset < end or self.pending:
-                if offset < end and len(self.pending) < DEPTH:
+                if offset < end and len(self.pending) < depth:
                     data = source.read(min(size, end - offset))
                     if len(data) != min(size, end - offset) or len(data) % BLOCK:
                         raise FastReadError("The source ended before the write did.")
