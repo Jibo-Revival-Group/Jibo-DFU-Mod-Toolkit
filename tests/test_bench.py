@@ -13,6 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import jibo_bench as bench
@@ -295,8 +296,14 @@ class SkillsEditTests(unittest.TestCase):
                 stream.seek(at)
                 stream.write(b"o")
         self.assertIn("'..' in /jibo/Jibo/Skills/@be/be ", fsck(self.robot).stdout)
-        bench.replace_folders(FakeDevice(self.robot), self.size, self.packages, self.work / "edit", log=lambda line: None)
-        subprocess.run(["e2fsck", "-fp", str(self.robot)], capture_output=True)  # clears the byte in the folders that stay
+        fs = bench.Ext4(bench.FileSource(self.robot).read, self.size)
+        self.assertIn('rmdir "/jibo/Jibo/Skills/other-skill"', fs.removal(bench.SKILLS_ROOT + "/other-skill"))
+        device = FakeDevice(self.robot)
+        with self.assertRaises(bench.Damaged):  # e2fsck counts the byte as an error, so BEep tidies it first
+            bench.replace_folders(device, self.size, self.packages, self.work / "edit", log=lambda line: None)
+        self.assertEqual(device.writes, [])
+        subprocess.run(["e2fsck", "-fp", str(self.robot)], capture_output=True)
+        bench.replace_folders(device, self.size, self.packages, self.work / "edit", log=lambda line: None)
         self.check_robot()
 
     def test_prefetch_reads_each_run_once_and_mirrors_it(self):
@@ -346,7 +353,122 @@ class SkillsEditTests(unittest.TestCase):
         self.assertEqual(device.writes, [])
 
 
+class StoppingDevice(FakeDevice):
+    """Every write after the first left ones fails, like a USB error."""
+    left = None
+
+    def write(self, offset, data):
+        if self.left is not None:
+            if self.left <= 0:
+                raise OSError("USB error (simulated)")
+            self.left -= 1
+        super().write(offset, data)
+
+
+class StoppedEditTests(SkillsEditTests):
+    """An edit that stops at any write: seen on Jibo from any computer, undone on the same one."""
+    # only this class's own tests: the parent's already ran
+    for _name in [n for n in dir(SkillsEditTests) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    def edit(self, left=None):
+        device, work = StoppingDevice(self.robot), Path(tempfile.mkdtemp(dir=self.work))
+        device.left = left
+        try:
+            bench.replace_folders(device, self.size, self.packages, work, log=lambda line: None)
+        except OSError:
+            pass
+        return device, work
+
+    def test_a_stop_at_any_write_is_marked_on_jibo_and_undone_from_the_originals(self):
+        clean = self.robot.read_bytes()
+        used = bench.Ext4(bench.FileSource(self.robot).read, self.size).allocated()
+        same = lambda: all(clean[u * 4096:(u + 1) * 4096] == now[u * 4096:(u + 1) * 4096] for u in used)  # noqa: E731
+        total = len(self.edit()[0].writes)
+        self.check_robot()
+        for cut in range(total):
+            with self.subTest(cut=cut):
+                self.robot.write_bytes(clean)
+                _, work = self.edit(cut)
+                now = self.robot.read_bytes()
+                if not same():
+                    with self.assertRaises(bench.Damaged):
+                        bench.Ext4(bench.FileSource(self.robot).read, self.size).editable()
+                if (work / "rollback-blocks.json").exists():
+                    self.assertTrue(bench.undo(FakeDevice(self.robot), work, log=lambda line: None))
+                now = self.robot.read_bytes()
+                self.assertTrue(same())
+                self.assertEqual(fsck(self.robot).returncode, 0)
+
+    def test_originals_that_dont_fit_change_nothing(self):
+        device, work = self.edit(len(self.edit()[0].writes))
+        self.assertFalse((work / "rollback-blocks.json").exists())  # finished: nothing to undo
+        self.assertFalse(bench.undo(device, work))
+        self.setUp()
+        _, work = self.edit(12)
+        record = json.loads((work / "rollback-blocks.json").read_text())
+        saved = (work / "rollback-blocks.bin").read_bytes()
+        changed = self.robot.read_bytes()
+        for damage in ("another block on Jibo", "the originals", "the record"):
+            with self.subTest(damage):
+                device = FakeDevice(self.robot)
+                if damage == "another block on Jibo":
+                    unit = record["blocks"][-1]
+                    self.robot.write_bytes(changed[:unit * 4096] + b"new" + changed[unit * 4096 + 3:])
+                else:
+                    self.robot.write_bytes(changed)
+                (work / "rollback-blocks.bin").write_bytes(saved[:-1] + b"?" if damage == "the originals" else saved)
+                (work / "rollback-blocks.json").write_text("{" if damage == "the record" else json.dumps(record))
+                self.assertFalse(bench.undo(device, work))
+                self.assertEqual(device.writes, [])
+
+    def test_damage_behind_a_clean_superblock_is_refused_before_anything_is_written(self):
+        """Up to BEep 2.3.3: free counts that don't match the bitmaps, which Jibo's kernel turns into a read-only /opt."""
+        subprocess.run(["debugfs", "-w", "-R", "set_bg 3 free_blocks_count 60000", str(self.robot)], check=True, capture_output=True)
+        subprocess.run(["debugfs", "-w", "-R", "set_bg 3 checksum calc", str(self.robot)], check=True, capture_output=True)
+        bench.Ext4(bench.FileSource(self.robot).read, self.size).editable()  # looks fine
+        device = FakeDevice(self.robot)
+        with self.assertRaisesRegex(bench.Damaged, "Free blocks count wrong for group #3"):
+            bench.replace_folders(device, self.size, self.packages, self.work / "edit", log=lambda line: None)
+        self.assertEqual(device.writes, [])
+
+    def test_a_pointer_outside_the_partition_is_damage_not_a_crash(self):
+        fs = bench.Ext4(bench.FileSource(self.robot).read, self.size)
+        number = fs.lookup("/jibo/Photos/p1.jpg")
+        at = fs.group((number - 1) // fs.inodes_per_group)[2] * fs.bs + (number - 1) % fs.inodes_per_group * fs.inode_size
+        for mode, field in ((b"\x80\x41", 0x28 + 12 + 8), (b"\x80\x81", 0x68)):  # a folder's extent; an attribute block
+            with self.subTest(field=field), self.robot.open("r+b") as stream:
+                stream.seek(at)
+                stream.write(mode)
+                stream.seek(at + field)
+                stream.write(b"\xf0\xff\xff\xff")
+                stream.flush()
+                with self.assertRaises(bench.Damaged):
+                    bench.Ext4(FakeDevice(self.robot).read, self.size, self.work / "sparse.img").healthy()
+
+    def test_an_edited_copy_e2fsck_finds_wrong_is_never_written(self):
+        device, debugfs = FakeDevice(self.robot), bench._debugfs
+
+        def broken(image, lines, work):
+            debugfs(image, lines + ["set_bg 3 free_blocks_count 60000"], work)
+        with unittest.mock.patch.object(bench, "_debugfs", broken), self.assertRaises(images.ImageError):
+            bench.replace_folders(device, self.size, self.packages, self.work / "edit", log=lambda line: None)
+        self.assertEqual(device.writes, [])
+
+    def test_the_sparse_copy_holds_all_that_e2fsck_reads(self):
+        fs = bench.Ext4(bench.FileSource(self.robot).read, self.size, self.work / "sparse.img")
+        fs.healthy()
+        self.assertLess(len(fs.units) * bench.BLOCK, self.size // 3)
+
+
 META_BG = ("-O", "meta_bg", "-g", "1024")  # 1 MiB groups: several runs of descriptors in a small image
+
+
+class MetaBgStoppedEditTests(StoppedEditTests):
+    extra = META_BG
+
+    test_the_sparse_copy_holds_all_that_e2fsck_reads = None  # tiny groups: nearly all of the image is metadata
 
 
 class MetaBgSkillsEditTests(SkillsEditTests):

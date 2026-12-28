@@ -16,6 +16,7 @@ is only a few dozen KiB.
 """
 import hashlib
 import json
+import os
 import re
 import struct
 import time
@@ -26,6 +27,7 @@ import jibo_block_rpc
 BLOCK = 4096
 SECTOR = 512
 GPT_SECTORS = 64
+WRITE_UNITS = 256  # 1 MiB per write request
 SLOW_READ_BYTES_PER_SECOND = 1_100_000  # estimate: emmc_server's 1-bit read speed from its notes
 
 
@@ -125,6 +127,58 @@ def guard_blocks(image, changed):
 
 # -- The write ------------------------------------------------------------------------------------
 
+def unclean(first):
+    """A partition's first 4 KiB block with its ext4 superblock marked "not clean, with errors". e2fsck then does its
+    full check and BEep (2.3.3 and older too) won't edit it as it is; Jibo's kernel only warns and still mounts it."""
+    block = bytearray(first)
+    if not struct.unpack_from("<I", block, 1024 + 0x64)[0] & 0x400:  # metadata_csum (never on Jibo) covers this field
+        struct.pack_into("<H", block, 1024 + 0x3A, 2)
+    return bytes(block)
+
+
+def replace_blocks(device, units, old, new, directory, log=None, partition=None):
+    """Change 4 KiB blocks a filesystem already uses (old and new: unit -> bytes) so that a stop anywhere shows on
+    Jibo himself and can be undone here: the originals are saved first, then the superblock is marked unclean, and the
+    new, clean superblock goes last. The caller has just checked that Jibo holds old, and checks new afterwards, then
+    calls finished(directory)."""
+    units, directory = sorted(set(units) | {0}), Path(directory)
+    rollback, digests = directory / "rollback-blocks.bin", []
+    with rollback.open("wb") as out:
+        for unit in units:
+            out.write(old(unit))
+            digests.append(hashlib.sha256(new(unit)).hexdigest())
+        out.flush()
+        os.fsync(out.fileno())
+    record = directory / "rollback-blocks.json"
+    with record.open("w") as out:  # last: from here on, blocks on Jibo may have changed
+        json.dump({"block_size": BLOCK, "partition": partition, "blocks": units, "image": rollback.name,
+                   "sha256": hashlib.sha256(rollback.read_bytes()).hexdigest(), "new": digests}, out)
+        out.flush()
+        os.fsync(out.fileno())
+    write_marked(device, units, old(0), new, log)
+    return rollback
+
+
+def write_marked(device, units, first, new, log=None):
+    """The writes of replace_blocks: block 0 (now: first) marked unclean, the other units, then new block 0."""
+    device.write(0, unclean(first))
+    done, progress = 0, _progress(log, "Wrote", len(units) * BLOCK)
+    step = getattr(device, "write_units", WRITE_UNITS)  # a fast-write device takes bigger requests
+    for start, count in ranges(u for u in units if u):
+        for at in range(start, start + count, step):
+            n = min(step, start + count - at)
+            device.write(at * BLOCK, b"".join(new(u) for u in range(at, at + n)))
+            done += n * BLOCK
+            progress(done)
+    device.write(0, new(0))
+    progress(len(units) * BLOCK)
+
+
+def finished(directory):
+    """The change is on Jibo and checked: there is nothing left to undo."""
+    (Path(directory) / "rollback-blocks.json").unlink()
+
+
 def _progress_line(verb, done, total):
     """A line BEep's window turns into time left and speed ("Writing 12.0/300.0 MiB")."""
     return "{} {:.1f}/{:.1f} MiB".format(verb, done / 1048576, total / 1048576)
@@ -189,22 +243,11 @@ def write_changed_blocks(device, reference, edited, directory, log=print):
                 raise BlockError("Jibo's storage doesn't match the copy BEep edited (block {}), so nothing "
                                  "was written. Run this step again to start from a fresh read.".format(first))
             progress(done)
-        rollback = directory / "rollback-blocks.bin"
-        with rollback.open("wb") as out:
-            for first, count in ranges(changed):
-                out.write(_read_image(ref, first, count))
-        record.update(status="write started", rollback=rollback.name,
-                      rollback_sha256=hashlib.sha256(rollback.read_bytes()).hexdigest())
-        (directory / "rollback-blocks.json").write_text(json.dumps(
-            {"block_size": BLOCK, "blocks": changed, "image": rollback.name,
-             "sha256": record["rollback_sha256"]}))
+        record["status"] = "write started"
         record_path.write_text(json.dumps(record))
         log("Writing {} changed blocks ({} KiB)…".format(len(changed), len(changed) * BLOCK // 1024))
-        progress, done = _progress(log, "Wrote", len(changed) * BLOCK), 0
-        for first, count in ranges(changed):
-            device.write(first * BLOCK, _read_image(new, first, count))
-            done += count * BLOCK
-            progress(done)
+        rollback = replace_blocks(device, changed, lambda u: _read_image(ref, u, 1), lambda u: _read_image(new, u, 1),
+                                  directory, log, "var")
         log("Reading every written block back…")
         progress, done = _progress(log, "Checked", len(changed) * BLOCK), 0
         for first, count in ranges(changed):
@@ -215,6 +258,7 @@ def write_changed_blocks(device, reference, edited, directory, log=print):
                 raise BlockError("Block {} didn't read back as written. The original blocks are saved in {} "
                                  "so they can be put back.".format(first, rollback))
             progress(done)
+    finished(directory)
     record["status"] = "verified"
     record_path.write_text(json.dumps(record))
     return {"status": "verified", "blocks": len(changed), "bytes": len(changed) * BLOCK,

@@ -46,6 +46,7 @@ class Tree(bench.Ext4):
 
     def unit(self, index):
         if index not in self.units:
+            self._inside(index)
             count = self._ahead(index)
             data = self._read(index * BLOCK, count * BLOCK)
             if len(data) != count * BLOCK:
@@ -118,6 +119,8 @@ class Tree(bench.Ext4):
             start = logical * self.bs
             if start >= size:
                 break
+            if physical is not None:
+                self._inside((physical + count) * self.bs // BLOCK - 1)
             yield from _zeros(start - pos)
             end = min(start + count * self.bs, size)
             for at in range(start, end, CHUNK):
@@ -180,14 +183,15 @@ def capture(read, size, roots, add, log=print):
     return counts
 
 
-def restore(device, size, file_set, chunks, work, log=print):
+def restore(device, size, file_set, chunks, work, log=print, reference=None):
     """Put a saved file set back on the partition behind device (read/write/hashes, like jibo_bench): each saved
     root is deleted and recreated with the saved contents, modes, owners and modification times. Roots the
-    backup didn't find are left alone. chunks(entry) gives a saved file's bytes (jibo_j5b.Reader.file_chunks)."""
+    backup didn't find are left alone. chunks(entry) gives a saved file's bytes (jibo_j5b.Reader.file_chunks).
+    reference: a whole copy of the partition as read(offset, length), read instead of Jibo."""
     work = Path(work)
     (work / "files").mkdir(parents=True, exist_ok=True)
-    fs = bench.Ext4(device.read, size, work / "sparse.img")
-    fs.editable()
+    fs = bench.Ext4((reference or device).read, size, work / "sparse.img")
+    fs.healthy()
     before = fs.allocated()
     entries = file_set["entries"]
     saved_roots = [root for root in file_set["roots"] if any(e["path"] == root for e in entries)]

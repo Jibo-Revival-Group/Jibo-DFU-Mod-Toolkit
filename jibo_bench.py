@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 
 import jibo_images as images
-from jibo_blocks import _has_super, _progress, _progress_line, ranges
+from jibo_blocks import WRITE_UNITS, _has_super, _progress, finished, ranges, replace_blocks, unclean, write_marked
 
 BLOCK = 4096
 ZERO = bytes(BLOCK)
@@ -42,11 +42,14 @@ PHOENIX_BLOCK = re.compile(rb"^# >>> phoenix-repoint >>>[^\n]*\n(?:.*\n)*?# <<< 
 PHOENIX_SUPERSEDED = re.compile(rb"^# superseded by phoenix-repoint: ", re.M)
 SKILLS_ROOT = "/jibo/Jibo/Skills"  # /opt/jibo/Jibo/Skills: the skills partition is mounted on /opt
 BEAM = ("@be/be", "jibo-tbd", "oobe-config", "jibo-diagnostics", "fin-goods-test")  # BEaker subsystem = folder
-WRITE_UNITS = 256  # 1 MiB per write request
 
 
 class BenchError(Exception):
     pass
+
+
+class Damaged(BenchError):
+    """The filesystem wasn't shut down cleanly or has errors: e2fsck has to put it right before an edit."""
 
 
 def _digest(value):
@@ -135,8 +138,13 @@ class Ext4:
         self.itable_blocks = -(-self.inodes_per_group * self.inode_size // self.bs)
 
     # reading
+    def _inside(self, index):
+        if not 0 <= index < self.size // BLOCK:  # a damaged pointer; the read behind it could do anything
+            raise BenchError("The list of files points outside this partition, so BEep won't edit it.")
+
     def unit(self, index):
         if index not in self.units:
+            self._inside(index)
             first = index - index % 16  # 64 KiB at a time: inode tables and directories cluster
             count = min(16, self.size // BLOCK - first)
             data = self._read(first * BLOCK, count * BLOCK)
@@ -153,6 +161,8 @@ class Ext4:
         and debugfs can touch a few hundred thousand units BEep hadn't read."""
         new = []
         for first, count in ranges(u for u in indexes if u not in self.units):
+            self._inside(first)
+            self._inside(first + count - 1)
             for start in range(first, first + count, most):
                 n = min(most, first + count - start)
                 data = self._read(start * BLOCK, n * BLOCK)
@@ -315,9 +325,47 @@ class Ext4:
     def editable(self):
         """Refuse a filesystem that isn't cleanly unmounted or uses features this edit doesn't handle."""
         if not self.state & 1 or self.state & 2 or self.incompat & 0x4 or self.last_orphan:
-            raise BenchError("Jibo's skills partition wasn't shut down cleanly, so BEep won't edit it.")
+            raise Damaged("Jibo's skills partition wasn't shut down cleanly, so BEep won't edit it.")
         if self.incompat & ~(0x2 | 0x10 | 0x40 | 0x80 | 0x200):
             raise BenchError("Jibo's skills partition uses ext4 features BEep doesn't edit.")
+
+    def metadata(self):
+        """Read everything e2fsck looks at (inode tables, folders, extent, link and attribute blocks), so a check of
+        the sparse image says the same as a check of the partition."""
+        self.allocated()  # group descriptors and bitmaps
+        tables, units = [], set()
+        for index in range(self.groups):
+            _, _, table, flags = self.group(index)
+            if not flags & 0x1:  # INODE_UNINIT: nobody reads that table
+                tables.append((index, table))
+                units.update(range(table * self.bs // BLOCK, -(-(table + self.itable_blocks) * self.bs // BLOCK)))
+        self.prefetch(units)
+        free = bytes(self.inode_size)
+        for index, table in tables:
+            data = self.get(table * self.bs, self.itable_blocks * self.bs)
+            for at in range(0, self.inodes_per_group * self.inode_size, self.inode_size):
+                raw = data[at:at + self.inode_size]
+                if raw == free or not raw[0x1A:0x1C].strip(b"\0"):  # no links: not in use
+                    continue
+                if struct.unpack_from("<I", raw, 0x68)[0]:
+                    self.block(struct.unpack_from("<I", raw, 0x68)[0])
+                kind, slow_link = raw[1] >> 4, raw[0x1C:0x20].strip(b"\0")
+                if kind in (4, 8) or (kind == 10 and slow_link):
+                    blocks = self.blocks(raw)
+                    # A file's data doesn't matter to e2fsck, but the journal (inode 8) starts with a header it reads.
+                    if kind != 8 or index * self.inodes_per_group + at // self.inode_size + 1 == 8:
+                        self.prefetch({b * self.bs // BLOCK for b in (blocks if kind != 8 else blocks[:1])})
+
+    def healthy(self):
+        """Raise Damaged unless e2fsck finds nothing wrong, whatever the superblock says: up to BEep 2.3.3, a Mod that
+        stopped halfway and the next one could leave a damaged filesystem marked clean."""
+        self.editable()
+        try:
+            self.metadata()
+            images._check_ext4(self.image)
+        except (BenchError, images.ImageError, struct.error, IndexError, ValueError, RecursionError) as exc:
+            raise Damaged("The list of files on this part of Jibo's storage has errors, so BEep won't edit it as it "
+                          "is.\n\nDetails: " + str(exc)) from exc
 
     def reset(self):
         """The local image back to exactly the units read from Jibo (zeros elsewhere)."""
@@ -483,8 +531,8 @@ def build_image(package, image, work, size=SERVICES_SIZE, label="services", inod
 
 # -- Writing changed blocks ----------------------------------------------------------------------
 
-def _differing(device, units, local, log=None):
-    """The units whose hash on the device differs from local(unit) -> bytes. log: progress lines."""
+def _differing(device, units, local, log=None, digest=_sha):
+    """The units whose hash on the device differs from digest(local(unit)). log: progress lines."""
     units, found, i, window = sorted(units), [], 0, getattr(device, "window", 4096)
     gap, progress = getattr(device, "gap", 64), _progress(log, "Checked", len(units) * BLOCK)
     while i < len(units):
@@ -494,7 +542,7 @@ def _differing(device, units, local, log=None):
         while j < len(units) and units[j] < first + window and (j == i or units[j] - units[j - 1] <= gap):
             j += 1
         remote = [_digest(h) for h in device.hashes(first * BLOCK, units[j - 1] - first + 1)]
-        found += [u for u in units[i:j] if remote[u - first] != _sha(local(u))]
+        found += [u for u in units[i:j] if remote[u - first] != digest(local(u))]
         i = j
         progress(i * BLOCK)
     return found
@@ -547,8 +595,8 @@ def replace_folders(device, size, packages, work, reference=None, log=print):
     work.mkdir(parents=True, exist_ok=True)
     source = reference if hasattr(reference, "read") else FileSource(reference) if reference else device
     fs = Ext4(source.read, size, work / "skills-sparse.img")
-    fs.editable()
-    before = fs.allocated()  # also reads every group's bitmaps, which debugfs loads
+    fs.healthy()  # also reads every group's bitmaps, which debugfs loads
+    before = fs.allocated()
     lines, made = [], set()
     skills = fs.lookup(SKILLS_ROOT)
     if skills is None:
@@ -584,29 +632,71 @@ def apply_edit(device, fs, before, lines, work, log=print, label="skills", again
         fs.reset()
     else:
         raise BenchError("BEep couldn't plan the {} change safely, so nothing was written.".format(label))
-    known = sorted(u for u in changed if u in fs.units)
+    images._check_ext4(fs.image)  # nothing goes to Jibo unless e2fsck finds the edited filesystem right
+    known = sorted({u for u in changed if u in fs.units} | ({0} if changed else set()))
     log("Checking {} blocks on Jibo before writing…".format(len(known)))
     if _differing(device, known, fs.units.__getitem__, log):
         raise BenchError("Jibo's storage doesn't match what BEep read, so nothing was written. " + again + ".")
-    rollback = work / "rollback-blocks.bin"
-    with rollback.open("wb") as out:
-        for unit in known:
-            out.write(fs.units[unit])
-    (work / "rollback-blocks.json").write_text(json.dumps({"block_size": BLOCK, "blocks": known, "image": rollback.name}))
     stream, local = _image_units(fs.image)
     with stream:
         fresh = sorted(set(changed) - set(known))  # blocks that were free: harmless if a write stops here
         log("Writing {} MiB of new {}, then {} KiB of filesystem changes…".format(
             len(fresh) * BLOCK >> 20, label, len(known) * BLOCK >> 10))
         _write(device, local, _differing(device, fresh, local, log), log)  # hashed first: the mailbox writes only blocks it has seen
-        _write(device, local, [u for u in known if u], log)
-        _write(device, local, [u for u in known if not u], log)  # the superblock last
+        if known:
+            replace_blocks(device, known, fs.units.__getitem__, local, work, log, getattr(device, "partition", None))
         log("Checking every written block…")
         if _differing(device, changed, local, log):
             raise BenchError("The {} didn't read back as written. {} to finish.".format(label, again))
+    if known:
+        finished(work)
     fs.image.unlink()
     return {"status": "verified" if changed else "unchanged", "blocks": len(changed),
-            "rollback": str(rollback)}
+            "rollback": str(work / "rollback-blocks.bin")}
+
+
+def undo(device, directory, log=print):
+    """Put back the blocks a stopped change (replace_blocks) had written, from the originals saved in directory.
+    Only when every block on Jibo is still either the original or the new one, which also proves that it's the same
+    Jibo and that he hasn't started since. True when nothing of that change is left on him; False when this record
+    doesn't fit what's on him, and then nothing is written."""
+    directory = Path(directory)
+    try:
+        record = json.loads((directory / "rollback-blocks.json").read_text())
+        units, saved = record["blocks"], (directory / record["image"]).read_bytes()
+        if len(saved) != len(units) * BLOCK or record.get("sha256", hashlib.sha256(saved).hexdigest()) != \
+                hashlib.sha256(saved).hexdigest():
+            return False
+        digests = record.get("new")
+        if not digests:  # BEep up to 2.3.3 kept no hashes, but its edited image stays beside a stopped change
+            image = next(p for p in (directory / n for n in ("skills-sparse.img", "sparse.img", "edited-var.img", "backup-var.img"))
+                         if p.is_file())
+            stream, local = _image_units(image)
+            with stream:
+                digests = [_sha(local(u)).hex() for u in units]
+        old = {u: saved[i * BLOCK:(i + 1) * BLOCK] for i, u in enumerate(units)}
+        del saved
+        new = {u: bytes.fromhex(h) for u, h in zip(units, digests, strict=True)}
+        if 0 not in old:  # up to 2.3.3, a var change that left the superblock alone
+            old[0] = device.read(0, BLOCK)
+            new[0] = _sha(old[0])
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        return False
+    first = _digest(device.hashes(0, 1)[0])
+    if first not in (_sha(old[0]), new[0], _sha(unclean(old[0]))):
+        return False
+    changed = _differing(device, old, old.__getitem__, log)
+    other = [u for u in _differing(device, changed, new.__getitem__, log, digest=bytes) if u]
+    if other:
+        return False
+    if not changed or (first == new[0] and len(changed) == sum(_sha(old[u]) != new[u] for u in old)):
+        return True  # it never started, or it finished
+    log("The last change to Jibo's storage stopped partway. Putting back the {} KiB it had changed…".format(
+        len(changed) * BLOCK >> 10))
+    write_marked(device, changed, old[0], old.__getitem__, log)
+    if _differing(device, old, old.__getitem__, log):
+        raise BenchError("The original blocks didn't read back as written.")
+    return True
 
 
 # -- Reading Jibo: his system slots --------------------------------------------------------------

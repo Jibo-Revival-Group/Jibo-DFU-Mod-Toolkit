@@ -79,7 +79,7 @@ class ChangedBlockTests(unittest.TestCase):
         self.assertEqual(bytes(device.data), edited.read_bytes())
         written = sorted(offset // blocks.BLOCK + i for kind, offset, length in device.events if kind == "write"
                          for i in range(length // blocks.BLOCK))
-        self.assertEqual(written, changed)
+        self.assertEqual(written, sorted(changed + [0]))  # block 0 twice: first marked unclean, at the end the new one
         # every read before the first write is a check, and every written block is read back after
         first_write = next(i for i, event in enumerate(device.events) if event[0] == "write")
         self.assertTrue(all(kind == "read" for kind, *_ in device.events[:first_write]))

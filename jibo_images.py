@@ -86,7 +86,7 @@ def _check_ext4(image):
         raise ImageError("e2fsck is required to check edited images (install e2fsprogs).")
     try:
         result = subprocess.run([executable, "-f", "-n", _host_path(image)], capture_output=True,
-                                text=True, timeout=300)
+                                text=True, errors="replace", timeout=300)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ImageError("Could not check the ext4 image: " + str(exc)) from exc
     if result.returncode:
@@ -107,7 +107,7 @@ def _replay_journal_on_copy(image):
         raise ImageError("e2fsck is required to prepare ext4 images (install e2fsprogs).")
     try:
         result = subprocess.run([executable, "-f", "-p", _host_path(image)], capture_output=True,
-                                text=True, timeout=300)
+                                text=True, errors="replace", timeout=300)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ImageError("Could not check the working ext4 copy: " + str(exc)) from exc
     if result.returncode not in (0, 1):
@@ -884,7 +884,7 @@ def edit_wifi(source, destination, ssid, password=None, open_network=False,
                 local.write_bytes(replacement)
                 local.chmod(0o600)
                 _run_debugfs(destination, "write " + _debugfs_arg(local) + " " + VAR_WIFI_PATH, writable=True)
-                _run_debugfs(destination, "set_inode_field " + VAR_WIFI_PATH + " mode 0644", writable=True)
+                _run_debugfs(destination, "set_inode_field " + VAR_WIFI_PATH + " mode 0100644", writable=True)
                 _run_debugfs(destination, "set_inode_field " + VAR_WIFI_PATH + " uid 0", writable=True)
                 _run_debugfs(destination, "set_inode_field " + VAR_WIFI_PATH + " gid 0", writable=True)
             else:

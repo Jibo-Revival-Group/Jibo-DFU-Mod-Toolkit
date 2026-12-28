@@ -353,7 +353,8 @@ class WriteVarEditTests(unittest.TestCase):
         self.assertEqual(result["status"], "verified")
         self.assertEqual(bytes(self.loader.disk), self.edited.read_bytes())
         written = sum(event[4] for event in self.loader.events if event[0] == "download" and event[3] == 2)
-        self.assertEqual(written, len(blocks.changed_blocks(self.reference, self.edited)))
+        # one more than the changed blocks: the superblock goes twice, first marked unclean
+        self.assertEqual(written, len(blocks.changed_blocks(self.reference, self.edited)) + 1)
 
     def test_a_live_mismatch_stops_before_any_write(self):
         self.loader.disk[1024 + 100] ^= 1  # the superblock is a guard block
