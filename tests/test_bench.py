@@ -62,10 +62,10 @@ class FileReader(bench.FileSource):
     pass
 
 
-def make_package(path, files=(), dirs=(), links=(), uid=0, gid=1000, devices=()):
-    """A BEaker-format package: an outer tar with ./filesystem.tar.bz2 (and a postinstall)."""
+def make_package(path, files=(), dirs=(), links=(), uid=0, gid=1000, devices=(), packed="bz2"):
+    """A BEaker-format package: an outer tar with ./filesystem.tar.bz2 (bzip2 or xz inside) and a postinstall."""
     inner = io.BytesIO()
-    with tarfile.open(fileobj=inner, mode="w:bz2") as tar:
+    with tarfile.open(fileobj=inner, mode="w:" + packed) as tar:
         root = tarfile.TarInfo("./")
         root.type, root.mode = tarfile.DIRTYPE, 0o755
         tar.addfile(root)
@@ -144,6 +144,18 @@ class ServicesImageTests(unittest.TestCase):
             self.assertIn("Mode:  0{:o}".format(mode), stat)
             self.assertRegex(stat, r"User:\s+0\s+Group:\s+1000")
         self.assertIn("Fast link dest: \"jibo-ssm/index.js\"", debugfs(image, "stat /bin/ssm"))
+
+    def test_a_package_opens_the_same_whether_its_files_are_bzip2_or_xz(self):
+        found = []
+        for packed, magic in (("bz2", b"BZh"), ("xz", b"\xfd7zXZ")):
+            package = make_package(self.work / (packed + ".tar"), [("bin/a", b"one" * 9000, 0o755), ("etc/b", b"two", 0o644)],
+                                   dirs=("bin", "etc"), links=(("bin/c", "a"),), packed=packed)
+            with tarfile.open(package) as outer:
+                self.assertTrue(outer.extractfile("./filesystem.tar.bz2").read(5).startswith(magic))
+            found.append([entry[:5] + ((entry[5].read_bytes() if entry[0] == "file" else entry[5]),)
+                          for entry in bench.package_entries(package, self.work / ("open-" + packed))])
+        self.assertEqual(found[0], found[1])
+        self.assertEqual(len(found[0]), 5)
 
     def test_building_the_same_package_twice_gives_the_same_blocks(self):
         self.assertEqual(images.sha256_file(self.build("a.img")), images.sha256_file(self.build("b.img")))

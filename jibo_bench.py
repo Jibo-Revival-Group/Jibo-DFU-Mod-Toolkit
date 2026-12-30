@@ -444,7 +444,7 @@ def package_entries(package, work):
         member = next((m for m in outer.getmembers() if _name(m.name) == "filesystem.tar.bz2"), None)
         if member is None:
             raise BenchError(Path(package).name + " isn't a Jibo update package (no filesystem.tar.bz2).")
-        with tarfile.open(fileobj=outer.extractfile(member), mode="r|bz2") as inner:
+        with tarfile.open(fileobj=outer.extractfile(member), mode="r|*") as inner:  # xz since 5x1 3.3.0, still under the .bz2 name
             for index, item in enumerate(inner):
                 name = _name(item.name)
                 if not name:
